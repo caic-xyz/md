@@ -120,7 +120,16 @@ func FormatBytes(n int64) string {
 	}
 }
 
-const specializedBuildContextPrefix = "rsc/specialized"
+const (
+	specializedBuildContextPrefix = "rsc/specialized"
+
+	// forkSnapshotCreatedLabel records when Fork committed a snapshot.
+	forkSnapshotCreatedLabel = "md.fork_snapshot_created_unix"
+	// forkSnapshotPruneAge keeps pruning off a snapshot that a Fork in another
+	// process has committed but not yet used to create its container; buildMu
+	// only serializes forks and pruning within one process.
+	forkSnapshotPruneAge = 15 * time.Minute
+)
 
 // New creates a Client with global MD tool config and initialises SSH
 // infrastructure (keys, authorized_keys, config.d include).
@@ -402,9 +411,7 @@ func (c *Client) BuildImage(ctx context.Context, stdout, stderr io.Writer, platf
 	// Clean up BuildKit cache (--mount=type=cache volumes from Dockerfiles).
 	// These are only useful during the build itself; pruning avoids leaving
 	// orphaned resources on disk.
-	if _, err := c.Runtime.Run(ctx, "", "builder", "prune", "-f"); err != nil {
-		_, _ = fmt.Fprintf(stdout, "- Warning: pruning build cache: %v\n", err)
-	}
+	c.pruneBuilderCache(ctx, stdout)
 	return nil
 }
 
@@ -468,91 +475,41 @@ func (c *Client) Warmup(ctx context.Context, stdout, stderr io.Writer, opts *War
 
 // PruneImages removes md-built images (specialized builds and fork snapshots)
 // and untagged copies of md's published images that are not used by any
-// container. Returns the list of removed image names, or IDs for untagged
-// images.
+// container, then prunes runtime build cache. A fork snapshot still backing a
+// container keeps its image; pruning only drops its tag. Returns the list of
+// removed or untagged image names, or IDs for untagged images.
 func (c *Client) PruneImages(ctx context.Context, stdout, stderr io.Writer) ([]string, error) {
 	c.buildMu.Lock()
 	defer c.buildMu.Unlock()
 	defer c.invalidateImageBuildCache()
-	// Select images by label rather than by name so untagged (dangling) images
-	// are still discovered: specialized builds whose tag a rebuild moved, fork
-	// snapshots left behind after their container is removed, and earlier
-	// md-root and md-user copies whose tag a pull moved. Podman drops the
-	// repository name of such a copy, so only its source label identifies it.
-	// Docker 29 omits untagged images from a plain listing, so list tagged and
-	// dangling images separately. --all would also list the labeled
-	// intermediate layers of Podman and legacy Docker builds, which rmi refuses
-	// because they have children.
-	type candidate struct{ id, name string }
-	var candidates []candidate
-	out, err := c.Runtime.Run(ctx, "", "images", "--format", "{{.ID}}\t{{.Repository}}", "--filter", "label=md.image_type", "--filter", "dangling=false")
+	candidates, err := c.mdImageCandidates(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("listing images: %w", err)
+		return nil, err
 	}
-	for line := range strings.SplitSeq(out, "\n") {
-		id, name, _ := strings.Cut(line, "\t")
-		if id, name = strings.TrimSpace(id), strings.TrimSpace(name); id != "" && name != "" {
-			candidates = append(candidates, candidate{id: id, name: name})
-		}
-	}
-	// Remove untagged images by ID: Docker reports the repository of an image
-	// pulled by digest, and rmi would resolve that name to its :latest tag.
-	for _, label := range []string{"md.image_type", "org.opencontainers.image.source=" + mdSourceURL} {
-		out, err := c.Runtime.Run(ctx, "", "images", "--format", "{{.ID}}", "--filter", "label="+label, "--filter", "dangling=true")
-		if err != nil {
-			return nil, fmt.Errorf("listing images: %w", err)
-		}
-		for id := range strings.SplitSeq(out, "\n") {
-			if id = strings.TrimSpace(id); id != "" && !slices.ContainsFunc(candidates, func(c candidate) bool { return c.id == id }) {
-				candidates = append(candidates, candidate{id: id})
-			}
-		}
-	}
-	if len(candidates) == 0 {
-		return nil, nil
-	}
-
-	// Collect image references used by md containers. Docker/Podman report the
-	// image name when tagged, or the image ID once the tag is gone (e.g. an
-	// untagged fork snapshot still backing its container).
-	containerOut, err := c.Runtime.Run(ctx, "", "ps", "-a", "--filter", "name=^md-", "--format", "{{.Image}}")
-	if err != nil {
-		return nil, fmt.Errorf("listing containers: %w", err)
-	}
-	inUse := make(map[string]struct{})
-	for img := range strings.SplitSeq(containerOut, "\n") {
-		if img = strings.TrimSpace(img); img != "" {
-			inUse[img] = struct{}{}
-		}
-	}
-
-	// Remove images referenced by no md container.
 	var removed []string
-	for _, cand := range candidates {
-		if _, used := inUse[cand.id]; used {
-			continue
+	if len(candidates) != 0 {
+		inUse, err := c.containerImageReferences(ctx)
+		if err != nil {
+			return nil, err
 		}
-		if cand.name != "" {
-			if _, used := inUse[cand.name]; used {
+		for _, img := range candidates {
+			if c.imageIsInUse(ctx, img, inUse) {
+				if !strings.HasPrefix(img, "md-fork-") {
+					continue
+				}
+				if err := c.Runtime.UntagImage(ctx, img); err != nil {
+					_, _ = fmt.Fprintf(stdout, "- Warning: failed to untag %s: %v\n", img, err)
+					continue
+				}
+			} else if _, err := c.Runtime.Run(ctx, "", "rmi", img); err != nil {
+				_, _ = fmt.Fprintf(stdout, "- Warning: failed to remove %s: %v\n", img, err)
 				continue
 			}
+			removed = append(removed, img)
 		}
-		target := cand.name
-		if target == "" {
-			target = cand.id
-		}
-		if _, err := c.Runtime.Run(ctx, "", "rmi", target); err != nil {
-			_, _ = fmt.Fprintf(stdout, "- Warning: failed to remove %s: %v\n", target, err)
-			continue
-		}
-		removed = append(removed, target)
+		slices.Sort(removed)
 	}
-	sort.Strings(removed)
-
-	// Clean up BuildKit build cache.
-	if _, err := c.Runtime.Run(ctx, "", "builder", "prune", "-f"); err != nil {
-		_, _ = fmt.Fprintf(stdout, "- Warning: pruning build cache: %v\n", err)
-	}
+	c.pruneBuilderCache(ctx, stdout)
 	return removed, nil
 }
 
@@ -753,6 +710,149 @@ func agentSymlinkContainerPath(root agentMountRoot, linkHostPath, rel string) (s
 	}
 	linkContainerPath := path.Join(root.containerPath, filepath.ToSlash(rel))
 	return path.Clean(path.Join(path.Dir(linkContainerPath), target)), nil
+}
+
+// mdImageCandidates returns images that md is allowed to consider for removal.
+//
+// The list includes md-built specialized images, stale fork snapshots, and
+// untagged copies of md-root and md-user whose tag a pull moved. Tagged images
+// are returned by name; untagged ones by ID because Docker reports the
+// repository of an image pulled by digest, and rmi would resolve that name to
+// its :latest tag.
+func (c *Client) mdImageCandidates(ctx context.Context) ([]string, error) {
+	// Select images by label rather than by name so untagged (dangling) images
+	// are still discovered: specialized builds whose tag a rebuild moved, fork
+	// snapshots left behind after their container is removed, and earlier
+	// md-root and md-user copies. Podman drops the repository name of such a
+	// copy, so only its source label identifies it. Docker 29 omits untagged
+	// images from a plain listing, so list tagged and dangling images
+	// separately. --all would also list the labeled intermediate layers of
+	// Podman and legacy Docker builds, which rmi refuses because they have
+	// children.
+	var targets []string
+	out, err := c.Runtime.Run(ctx, "", "images", "--format", "{{.Repository}}", "--filter", "label=md.image_type", "--filter", "dangling=false")
+	if err != nil {
+		return nil, fmt.Errorf("listing images: %w", err)
+	}
+	for name := range strings.SplitSeq(out, "\n") {
+		if name = strings.TrimSpace(name); name != "" && !slices.Contains(targets, name) {
+			targets = append(targets, name)
+		}
+	}
+	for _, label := range []string{"md.image_type", "org.opencontainers.image.source=" + mdSourceURL} {
+		out, err := c.Runtime.Run(ctx, "", "images", "--format", "{{.ID}}", "--filter", "label="+label, "--filter", "dangling=true")
+		if err != nil {
+			return nil, fmt.Errorf("listing images: %w", err)
+		}
+		for id := range strings.SplitSeq(out, "\n") {
+			if id = strings.TrimSpace(id); id != "" && !slices.Contains(targets, id) {
+				targets = append(targets, id)
+			}
+		}
+	}
+
+	now := time.Now()
+	var allImages []string
+	for _, target := range targets {
+		imageType, err := c.imageLabel(ctx, target, "md.image_type")
+		if err != nil {
+			c.Logger.Log(ctx, slog.LevelDebug, "skipping image with unreadable type label", "image", target, "err", err)
+			continue
+		}
+		switch strings.TrimSpace(imageType) {
+		case imageTypeSpecialized:
+			allImages = append(allImages, target)
+		case imageTypeForkSnapshot:
+			if c.forkSnapshotIsPrunable(ctx, target, now) {
+				allImages = append(allImages, target)
+			}
+		case "", "<no value>":
+			// Only the source-label query yields an image without md.image_type:
+			// an untagged md-root or md-user copy.
+			allImages = append(allImages, target)
+		}
+	}
+	return allImages, nil
+}
+
+// containerImageReferences returns image tags and image IDs used by containers.
+//
+// Tags catch normal runtime output. IDs catch cases where a tag was moved or
+// removed while a container still references the old image object.
+func (c *Client) containerImageReferences(ctx context.Context) ([]string, error) {
+	out, err := c.Runtime.Run(ctx, "", "ps", "-a", "--no-trunc", "--format", "{{.Image}}")
+	if err != nil {
+		return nil, fmt.Errorf("listing containers: %w", err)
+	}
+	var refs []string
+	for img := range strings.SplitSeq(out, "\n") {
+		if img != "" && !slices.Contains(refs, img) {
+			refs = append(refs, img)
+		}
+	}
+
+	idsOut, err := c.Runtime.Run(ctx, "", "ps", "-a", "--quiet", "--no-trunc")
+	if err != nil {
+		return nil, fmt.Errorf("listing container IDs: %w", err)
+	}
+	ids := strings.Fields(idsOut)
+	if len(ids) == 0 {
+		return refs, nil
+	}
+	args := make([]string, 0, 3+len(ids))
+	args = append(args, "inspect", "--format", "{{.Image}}")
+	args = append(args, ids...)
+	imageIDs, err := c.Runtime.Run(ctx, "", args...)
+	if err != nil {
+		return nil, fmt.Errorf("inspecting container images: %w", err)
+	}
+	for id := range strings.SplitSeq(imageIDs, "\n") {
+		if id != "" && !slices.Contains(refs, id) {
+			refs = append(refs, id)
+		}
+	}
+	return refs, nil
+}
+
+func (c *Client) imageIsInUse(ctx context.Context, image string, inUse []string) bool {
+	if slices.Contains(inUse, image) {
+		return true
+	}
+	id, err := c.imageID(ctx, image)
+	if err != nil || id == "" {
+		return false
+	}
+	return slices.Contains(inUse, id)
+}
+
+// forkSnapshotIsPrunable reports whether a fork snapshot is older than
+// forkSnapshotPruneAge. A snapshot without a readable creation time is kept.
+func (c *Client) forkSnapshotIsPrunable(ctx context.Context, image string, now time.Time) bool {
+	created, err := c.imageLabel(ctx, image, forkSnapshotCreatedLabel)
+	if err != nil {
+		c.Logger.Log(ctx, slog.LevelDebug, "skipping fork snapshot with unreadable creation label", "image", image, "err", err)
+		return false
+	}
+	createdUnix, err := strconv.ParseInt(strings.TrimSpace(created), 10, 64)
+	if err != nil || createdUnix <= 0 {
+		c.Logger.Log(ctx, slog.LevelDebug, "skipping fork snapshot with invalid creation label", "image", image, "created", created, "err", err)
+		return false
+	}
+	return !now.Before(time.Unix(createdUnix, 0).Add(forkSnapshotPruneAge))
+}
+
+func (c *Client) imageLabel(ctx context.Context, image, label string) (string, error) {
+	return c.Runtime.Run(ctx, "", "image", "inspect", image, "--format", fmt.Sprintf("{{index .Config.Labels %q}}", label))
+}
+
+func (c *Client) pruneBuilderCache(ctx context.Context, stdout io.Writer) {
+	args := []string{"builder", "prune", "-f"}
+	if c.Runtime.Name() == "podman" {
+		args = append(args, "--build-cache")
+	}
+	if _, err := c.Runtime.Run(ctx, "", args...); err != nil {
+		_, _ = fmt.Fprintf(stdout, "- Warning: pruning build cache: %v\n", err)
+	}
 }
 
 func (c *Client) containerFromRuntime(ctx context.Context, raw containers.Container) (*Container, error) {
@@ -1513,6 +1613,9 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 	if err != nil {
 		return "", err
 	}
+	targetImageIDBefore, _ := c.imageID(ctx, imageName)
+	var baseImageIDBefore string
+	var baseImageIDAfter string
 	// References without an explicit registry are ambiguous: they may name a
 	// local image tag or a Docker Hub repository. Prefer an existing local
 	// image; otherwise pull from the default registry.
@@ -1527,7 +1630,7 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 		}
 	} else {
 		// Compare the local image ID before and after pull to detect changes.
-		idBefore, _ := c.Runtime.Run(ctx, "", "image", "inspect", baseImage, "--format", "{{.Id}}")
+		baseImageIDBefore, _ = c.imageID(ctx, baseImage)
 		baseDigestBefore, _ := c.baseImageDigest(ctx, baseImage)
 		if !quiet {
 			_, _ = fmt.Fprintf(stdout, "- Pulling base image %s ...\n", baseImage)
@@ -1543,7 +1646,7 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 			}
 		}
 		if pullErr != nil {
-			if idBefore == "" {
+			if baseImageIDBefore == "" {
 				return "", pullErr
 			}
 			c.Logger.Log(ctx, slog.LevelWarn, "failed to pull base image; using local copy", "image", baseImage, "err", pullErr)
@@ -1552,12 +1655,12 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 			}
 		} else {
 			remoteBasePulled = true
-			idAfter, _ := c.Runtime.Run(ctx, "", "image", "inspect", baseImage, "--format", "{{.Id}}")
-			if idBefore != "" && idAfter != "" && idBefore != idAfter {
+			baseImageIDAfter, _ = c.imageID(ctx, baseImage)
+			if baseImageIDBefore != "" && baseImageIDAfter != "" && baseImageIDBefore != baseImageIDAfter {
 				c.untagSpecializedImageIfBasedOn(ctx, imageName, baseDigestBefore)
 			}
 			if !quiet {
-				if idBefore != "" && idBefore == idAfter {
+				if baseImageIDBefore != "" && baseImageIDBefore == baseImageIDAfter {
 					_, _ = fmt.Fprintf(stdout, "  Base image is up to date.\n")
 				} else if v := c.getImageVersionLabel(ctx, baseImage); strings.HasPrefix(v, "v") {
 					_, _ = fmt.Fprintf(stdout, "  Version: %s\n", v)
@@ -1670,50 +1773,73 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 	}
 	buildArgs = append(buildArgs, filepath.ToSlash(contextDir))
 
-	if quiet {
-		// Capture both streams. A contract failure prints its reason from md's own
-		// startup check, and the runtimes do not agree on whether build output
-		// goes to stdout or stderr.
-		var output strings.Builder
-		err := c.Runtime.RunOut(ctx, "", &output, &output, buildArgs...)
-		if err != nil {
-			buildErr := buildImageError(err, output.String())
-			if isStaleBuilderCacheErr(buildErr) {
-				if _, pruneErr := c.Runtime.Run(ctx, "", "builder", "prune", "-f"); pruneErr != nil {
-					return "", buildErr
-				}
-				var retryOutput strings.Builder
-				if err2 := c.Runtime.RunOut(ctx, "", &retryOutput, &retryOutput, buildArgs...); err2 != nil {
-					return "", buildImageError(err2, retryOutput.String())
-				}
-			} else {
-				return "", buildErr
+	runBuild := func() error {
+		if quiet {
+			// Capture both streams. A contract failure prints its reason from md's own
+			// startup check, and the runtimes do not agree on whether build output
+			// goes to stdout or stderr.
+			var output strings.Builder
+			if err := c.Runtime.RunOut(ctx, "", &output, &output, buildArgs...); err != nil {
+				return buildImageError(err, output.String())
 			}
+			return nil
 		}
-	} else {
 		if err := c.Runtime.RunOut(ctx, "", stdout, stderr, buildArgs...); err != nil {
-			buildErr := fmt.Errorf("building image: %w", err)
-			if isStaleBuilderCacheErr(buildErr) {
-				_, _ = fmt.Fprintln(stdout, "- Stale BuildKit cache detected; pruning and retrying ...")
-				if _, pruneErr := c.Runtime.Run(ctx, "", "builder", "prune", "-f"); pruneErr != nil {
-					return "", buildErr
-				}
-				if err2 := c.Runtime.RunOut(ctx, "", stdout, stderr, buildArgs...); err2 != nil {
-					return "", fmt.Errorf("building image: %w", err2)
-				}
-			} else {
-				return "", buildErr
-			}
+			return buildImageError(err, "")
 		}
+		return nil
 	}
-	imageID, err := os.ReadFile(iidFile) //nolint:gosec // iidFile is created under our private temporary build context.
+	buildErr := runBuild()
+	if buildErr != nil && isStaleBuilderCacheErr(buildErr) {
+		if !quiet {
+			_, _ = fmt.Fprintln(stdout, "- Stale BuildKit cache detected; pruning and retrying ...")
+		}
+		if _, pruneErr := c.Runtime.Run(ctx, "", "builder", "prune", "-f"); pruneErr != nil {
+			return "", buildErr
+		}
+		buildErr = runBuild()
+	}
+	if buildErr != nil {
+		return "", buildErr
+	}
+	imageIDData, err := os.ReadFile(iidFile) //nolint:gosec // iidFile is created under our private temporary build context.
 	if err != nil {
 		return "", fmt.Errorf("reading built image ID: %w", err)
 	}
-	if id := strings.TrimSpace(string(imageID)); id != "" {
-		return id, nil
+	imageID := strings.TrimSpace(string(imageIDData))
+	if imageID == "" {
+		return "", errors.New("reading built image ID: empty iidfile")
 	}
-	return "", errors.New("reading built image ID: empty iidfile")
+	// Remove the specialized image first: it is a child of the replaced base.
+	c.removeReplacedImage(ctx, stdout, quiet, targetImageIDBefore, imageID, "specialized image")
+	c.removeReplacedImage(ctx, stdout, quiet, baseImageIDBefore, baseImageIDAfter, "base image")
+	return imageID, nil
+}
+
+// removeReplacedImage removes previousID when a build or pull replaced it with
+// currentID.
+//
+// The runtime refuses to remove an image that a container, another tag, or a
+// child image still uses; that image is kept for PruneImages to reclaim later.
+func (c *Client) removeReplacedImage(ctx context.Context, stdout io.Writer, quiet bool, previousID, currentID, description string) {
+	if previousID == "" || currentID == "" || previousID == currentID {
+		return
+	}
+	if _, err := c.Runtime.Run(ctx, "", "rmi", previousID); err != nil {
+		c.Logger.Log(ctx, slog.LevelDebug, "keeping replaced image", "image", previousID, "description", description, "err", err)
+		return
+	}
+	if !quiet {
+		_, _ = fmt.Fprintf(stdout, "  Removed replaced %s %s.\n", description, shortImageID(previousID))
+	}
+}
+
+func shortImageID(imageID string) string {
+	id := strings.TrimPrefix(imageID, "sha256:")
+	if len(id) <= 12 {
+		return id
+	}
+	return id[:12]
 }
 
 func stageStartupScripts(contextDir string) error {

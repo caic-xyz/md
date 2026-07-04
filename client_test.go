@@ -643,12 +643,18 @@ func TestClient(t *testing.T) {
 			// Docker 29 omits untagged images from a listing without --all;
 			// dangling=true still lists them. sha256:old is a specialized
 			// build on md-user, so it carries both labels; sha256:base is an
-			// earlier md-user pull.
+			// earlier md-user pull, which has no md.image_type label.
 			rt := &danglingImageRuntime{
-				tagged: "sha256:tagged\tmd-specialized-current",
+				tagged: "md-specialized-current",
 				dangling: map[string]string{
 					"label=md.image_type": "sha256:old\nsha256:snapshot\nsha256:inuse",
 					"label=org.opencontainers.image.source=" + mdSourceURL: "sha256:base\nsha256:old",
+				},
+				imageTypes: map[string]string{
+					"md-specialized-current": imageTypeSpecialized,
+					"sha256:inuse":           imageTypeSpecialized,
+					"sha256:old":             imageTypeSpecialized,
+					"sha256:snapshot":        imageTypeForkSnapshot,
 				},
 				inUse: "sha256:inuse",
 			}
@@ -1245,14 +1251,16 @@ func (r *retagRuntime) Run(ctx context.Context, dir string, args ...string) (str
 
 // danglingImageRuntime lists md images the way Docker 29 does: untagged images
 // appear only under the dangling=true filter. dangling maps a label filter to
-// the IDs of the untagged images it selects.
+// the IDs of the untagged images it selects. imageTypes maps an image to its
+// md.image_type label; fork snapshots are old enough to prune.
 type danglingImageRuntime struct {
 	containers.Runtime
 
-	tagged   string
-	dangling map[string]string
-	inUse    string
-	removed  []string
+	tagged     string
+	dangling   map[string]string
+	imageTypes map[string]string
+	inUse      string
+	removed    []string
 }
 
 func (r *danglingImageRuntime) Run(_ context.Context, _ string, args ...string) (string, error) {
@@ -1266,7 +1274,22 @@ func (r *danglingImageRuntime) Run(_ context.Context, _ string, args ...string) 
 				return r.dangling[args[i+1]], nil
 			}
 		}
+	case "image":
+		if args[1] != "inspect" {
+			break
+		}
+		switch format := args[len(args)-1]; format {
+		case "{{.Id}}":
+			return args[2], nil
+		case `{{index .Config.Labels "md.image_type"}}`:
+			return r.imageTypes[args[2]], nil
+		case `{{index .Config.Labels "md.fork_snapshot_created_unix"}}`:
+			return "1", nil
+		}
 	case "ps":
+		if slices.Contains(args, "--quiet") {
+			return "", nil
+		}
 		return r.inUse, nil
 	case "rmi":
 		r.removed = append(r.removed, args[1])
@@ -1275,6 +1298,10 @@ func (r *danglingImageRuntime) Run(_ context.Context, _ string, args ...string) 
 		return "", nil
 	}
 	return "", fmt.Errorf("unexpected command: %s", strings.Join(args, " "))
+}
+
+func (r *danglingImageRuntime) Name() string {
+	return "docker"
 }
 
 // launchPruneRuntime pauses container creation to exercise concurrent pruning.
@@ -1404,7 +1431,7 @@ func (r *imageDecisionRuntime) Run(_ context.Context, _ string, args ...string) 
 		if r.missing || slices.Contains(args, "dangling=true") {
 			return "", nil
 		}
-		return r.imageID + "\t" + r.imageName, nil
+		return r.imageName, nil
 	case "ps", "builder":
 		return "", nil
 	case "rmi":
@@ -1547,6 +1574,13 @@ func (r *imageDecisionRuntime) inspectSpecializedImage(format string) (string, e
 		return r.storedManifest, nil
 	case `{{index .Config.Labels "md.cache_key"}}`:
 		return "", nil
+	case `{{index .Config.Labels "md.image_type"}}`:
+		if strings.HasPrefix(r.imageName, "md-fork-") {
+			return imageTypeForkSnapshot, nil
+		}
+		return imageTypeSpecialized, nil
+	case `{{index .Config.Labels "md.fork_snapshot_created_unix"}}`:
+		return "1", nil
 	default:
 		return "", fmt.Errorf("unexpected specialized image format: %s", format)
 	}

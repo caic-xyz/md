@@ -5978,17 +5978,19 @@ func TestFork(t *testing.T) {
 
 	t.Run("valid_snapshot_clears_runtime_state", func(t *testing.T) {
 		t.Parallel()
-		changes := forkSnapshotConfigChanges("md.sudo md.sudo-password md.image_type custom.label")
+		created := time.Unix(123, 0)
+		changes := forkSnapshotConfigChanges("md.sudo md.sudo-password md.image_type custom.label", created)
 		for _, want := range []string{
-			"LABEL md.sudo=",
-			"LABEL md.sudo-password=",
-			"LABEL custom.label=",
 			"ENV MD_HOST_GID=",
 			"ENV MD_HOST_UID=",
 			"ENV MD_SUDO_PASSWORD=",
 			"ENV MD_TAILSCALE=",
 			"ENV TAILSCALE_AUTHKEY=",
+			"LABEL custom.label=",
+			"LABEL md.fork_snapshot_created_unix=123",
 			"LABEL md.image_type=fork-snapshot",
+			"LABEL md.sudo-password=",
+			"LABEL md.sudo=",
 		} {
 			if !slices.Contains(changes, want) {
 				t.Fatalf("fork snapshot changes missing %q in %v", want, changes)

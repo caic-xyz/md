@@ -2712,7 +2712,11 @@ func (c *Container) Fork(ctx context.Context, stdout, stderr io.Writer, opts *Fo
 	// createContainer sets them fresh on the forked container.
 	// docker commit bakes container labels into the image; any label
 	// not explicitly re-set by createContainer would leak through.
-	snapshotImage := "md-fork-" + c.Name
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return nil, fmt.Errorf("generating fork snapshot suffix: %w", err)
+	}
+	snapshotImage := fmt.Sprintf("md-fork-%s-%s", c.Name, hex.EncodeToString(suffix[:]))
 	attempt.snapshotImage = snapshotImage
 	if !opts.Quiet {
 		_, _ = fmt.Fprintf(stdout, "- Snapshotting container %s → %s ...\n", c.Name, snapshotImage)
@@ -2723,7 +2727,7 @@ func (c *Container) Fork(ctx context.Context, stdout, stderr io.Writer, opts *Fo
 		return nil, fmt.Errorf("inspecting source container: %w", err)
 	}
 	commitArgs := []string{"commit"}
-	for _, change := range forkSnapshotConfigChanges(strings.Join(slices.Sorted(maps.Keys(sourceInfo.Labels)), " ")) {
+	for _, change := range forkSnapshotConfigChanges(strings.Join(slices.Sorted(maps.Keys(sourceInfo.Labels)), " "), time.Now()) {
 		commitArgs = append(commitArgs, "--change", change)
 	}
 	commitArgs = append(commitArgs, c.Name, snapshotImage)
@@ -2950,20 +2954,24 @@ func forkPrimaryBranchSetupCommand(oldBranch, newBranch string) string {
 //
 // It clears labels and runtime ENV inherited from the source container image so
 // createContainer can apply the fork's requested metadata and capabilities, then
-// stamps imageTypeLabelKey so the snapshot stays discoverable for pruning even
-// after it is untagged.
-func forkSnapshotConfigChanges(labelCSV string) []string {
+// stamps md.image_type so the snapshot stays discoverable for pruning even
+// after it is untagged, and the creation time that keeps pruning off a snapshot
+// a concurrent fork is still using.
+func forkSnapshotConfigChanges(labelCSV string, now time.Time) []string {
 	labels := strings.Fields(labelCSV)
-	changes := make([]string, 0, len(labels)+len(forkSnapshotEnvKeys)+1)
+	changes := make([]string, 0, len(labels)+len(forkSnapshotEnvKeys)+2)
 	for _, key := range labels {
 		changes = append(changes, "LABEL "+key+"=")
 	}
 	for _, key := range forkSnapshotEnvKeys {
 		changes = append(changes, "ENV "+key+"=")
 	}
-	// Applied after the clearing pass above so it wins over an inherited
-	// md.image_type (the source runs on a specialized image).
-	changes = append(changes, "LABEL md.image_type="+imageTypeForkSnapshot)
+	// Applied after the clearing pass above so they win over labels inherited
+	// from the source, which runs on a specialized image or an earlier snapshot.
+	changes = append(changes,
+		"LABEL md.image_type="+imageTypeForkSnapshot,
+		"LABEL "+forkSnapshotCreatedLabel+"="+strconv.FormatInt(now.Unix(), 10),
+	)
 	return changes
 }
 

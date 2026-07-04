@@ -243,8 +243,14 @@ func runFakePruneRuntime(args []string) int {
 		}
 	case "images":
 		if slices.Contains(args, "dangling=false") {
-			_, _ = fmt.Fprintln(os.Stdout, "sha256:unused\tmd-specialized-unused")
+			_, _ = fmt.Fprintln(os.Stdout, "md-specialized-unused")
 		}
+	case "image":
+		if len(args) >= 2 && args[1] == "inspect" {
+			_, _ = fmt.Fprintln(os.Stdout, "specialized")
+			return 0
+		}
+		fallthrough
 	case "ps", "rmi", "builder":
 	default:
 		_, _ = fmt.Fprintf(os.Stderr, "unexpected fake prune runtime command: %s\n", strings.Join(args, " "))
