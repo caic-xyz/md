@@ -2,7 +2,7 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
-// Tests for container types, lifecycle, and Git synchronization.
+// Tests for container types, lifecycle, Git synchronization, and unmapped repository detection.
 
 package md
 
@@ -6636,5 +6636,196 @@ func TestEnvFileContentSourced(t *testing.T) {
 	want := "AIzaSyTEST\nhello world\nit's\nvalue"
 	if string(out) != want {
 		t.Errorf("sourced variables = %q, want %q", out, want)
+	}
+}
+
+func TestUnmappedRepo(t *testing.T) {
+	t.Parallel()
+	t.Run("AtRisk", func(t *testing.T) {
+		t.Parallel()
+		clean := UnmappedRepo{ContainerPath: "/home/user/src/x", URL: "https://example.com/x", Branch: "main", Upstream: "origin/main"}
+		if clean.AtRisk() {
+			t.Error("clean clone is at risk")
+		}
+		ahead := clean
+		ahead.Ahead = 2
+		if ahead.AtRisk() {
+			t.Error("commits ahead of upstream but on a remote-tracking ref are at risk")
+		}
+		for name, u := range map[string]UnmappedRepo{
+			"error":     {Error: "fatal: not a git repository"},
+			"changed":   {Changed: 1},
+			"untracked": {Untracked: 1},
+			"unpushed":  {Unpushed: 1},
+			"stashes":   {Stashes: 1},
+		} {
+			if !u.AtRisk() {
+				t.Errorf("%s: not at risk", name)
+			}
+		}
+	})
+}
+
+func TestParseUnmappedRepos(t *testing.T) {
+	t.Parallel()
+	rec := func(fields ...string) string { return strings.Join(fields, "\x00") + "\x00" }
+	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
+		out := rec("/home/user/src/a b", "", "git@example.com:a.git", "feature x", "origin/main", "1", "2", "3", "4", "5") +
+			rec("/home/user/src/caic2", "", "", "", "", "0", "0", "0", "0", "0") +
+			rec("/home/user/src/broken", "fatal: not a git repository", "", "", "", "0", "0", "0", "0", "0")
+		got, err := parseUnmappedRepos(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []UnmappedRepo{
+			{ContainerPath: "/home/user/src/a b", URL: "git@example.com:a.git", Branch: "feature x", Upstream: "origin/main", Changed: 1, Untracked: 2, Ahead: 3, Unpushed: 4, Stashes: 5},
+			{ContainerPath: "/home/user/src/caic2"},
+			{ContainerPath: "/home/user/src/broken", Error: "fatal: not a git repository"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("parseUnmappedRepos()\n got %+v\nwant %+v", got, want)
+		}
+		if got, err := parseUnmappedRepos(""); err != nil || got != nil {
+			t.Errorf("parseUnmappedRepos(\"\") = %v, %v", got, err)
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		t.Parallel()
+		for name, out := range map[string]string{
+			"truncated":   rec("/home/user/src/a", "", "", "main"),
+			"not_integer": rec("/home/user/src/a", "", "", "main", "", "x", "0", "0", "0", "0"),
+		} {
+			if _, err := parseUnmappedRepos(out); err == nil {
+				t.Errorf("%s: no error", name)
+			}
+		}
+	})
+}
+
+// TestUnmappedReposScript runs the scan against real repositories.
+func TestUnmappedReposScript(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("the scan is a bash script that runs in a Linux container")
+	}
+	tmp := t.TempDir()
+	globalConfig := filepath.Join(tmp, "gitconfig")
+	writeTestFile(t, globalConfig, "")
+	env := append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_CONFIG_GLOBAL="+globalConfig,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"LANG=C",
+	)
+	run := func(dir string, args ...string) string {
+		cmd := exec.CommandContext(t.Context(), args[0], args[1:]...) //nolint:gosec // args are from test code
+		cmd.Dir = dir
+		cmd.Env = env
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s: %v: %s", strings.Join(args, " "), err, stderr.String())
+		}
+		return string(out)
+	}
+	mkdir := func(p string) string {
+		if err := os.MkdirAll(p, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	initRepo := func(p string) string {
+		run(mkdir(p), "git", "init", "-q", "-b", "main")
+		run(p, "git", "commit", "-q", "--allow-empty", "-m", "initial")
+		return p
+	}
+
+	origin := filepath.Join(tmp, "origin.git")
+	run(tmp, "git", "init", "-q", "--bare", "-b", "main", origin)
+	seed := initRepo(filepath.Join(tmp, "seed"))
+	run(seed, "git", "push", "-q", origin, "main")
+
+	root := mkdir(filepath.Join(tmp, "src"))
+	writeTestFile(t, filepath.Join(root, "AGENTS.md"), "# Environment\n")
+	writeTestFile(t, filepath.Join(root, "tool_versions.md"), "")
+
+	run(root, "git", "clone", "-q", origin, "clean")
+	clone := func(name string) string {
+		run(root, "git", "clone", "-q", origin, name)
+		return filepath.Join(root, name)
+	}
+
+	ahead := clone("ahead")
+	run(ahead, "git", "commit", "-q", "--allow-empty", "-m", "ahead")
+
+	dirty := clone("dirty dir")
+	writeTestFile(t, filepath.Join(dirty, "tracked"), "a")
+	run(dirty, "git", "add", "tracked")
+	writeTestFile(t, filepath.Join(dirty, "untracked file"), "")
+	mkdir(filepath.Join(dirty, "new dir"))
+	writeTestFile(t, filepath.Join(dirty, "new dir", "a"), "")
+	writeTestFile(t, filepath.Join(dirty, "new dir", "b"), "")
+
+	stashed := clone("stashed")
+	writeTestFile(t, filepath.Join(stashed, "f"), "")
+	run(stashed, "git", "stash", "push", "-q", "-u")
+
+	detached := clone("detached")
+	run(detached, "git", "checkout", "-q", "--detach")
+	run(detached, "git", "commit", "-q", "--allow-empty", "-m", "detached")
+
+	// The scan does not descend into local, so its nested repository is only an untracked directory.
+	local := initRepo(filepath.Join(root, "local"))
+	initRepo(filepath.Join(local, "nested"))
+	run(local, "git", "remote", "add", "fork", "https://example.com/fork.git")
+
+	run(seed, "git", "worktree", "add", "-q", "-b", "wt", filepath.Join(root, "worktree"))
+
+	// The scan does not descend into a directory that is not a repository.
+	initRepo(filepath.Join(root, "org", "deeper"))
+
+	mapped := initRepo(filepath.Join(root, "caic"))
+	nestedMapped := initRepo(filepath.Join(root, "github", "caic"))
+
+	if err := os.Symlink(ahead, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	mkdir(filepath.Join(root, "broken"))
+	writeTestFile(t, filepath.Join(root, "broken", ".git"), "")
+
+	mappedPaths := []string{filepath.ToSlash(mapped), filepath.ToSlash(nestedMapped)}
+	out := run(root, append([]string{"bash", "-c", unmappedReposScript, "_", root}, mappedPaths...)...)
+	for _, m := range mappedPaths {
+		if strings.Contains(out, m) {
+			t.Errorf("scan inspected mapped path %s:\n%q", m, out)
+		}
+	}
+	got, err := parseUnmappedRepos(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range got {
+		if got[i].Error != "" {
+			got[i].Error = "set"
+		}
+	}
+	p := func(rel string) string { return filepath.ToSlash(filepath.Join(root, rel)) }
+	want := []UnmappedRepo{
+		{ContainerPath: p("ahead"), URL: origin, Branch: "main", Upstream: "origin/main", Ahead: 1, Unpushed: 1},
+		{ContainerPath: p("broken"), Error: "set"},
+		{ContainerPath: p("clean"), URL: origin, Branch: "main", Upstream: "origin/main"},
+		{ContainerPath: p("detached"), URL: origin, Unpushed: 1},
+		{ContainerPath: p("dirty dir"), URL: origin, Branch: "main", Upstream: "origin/main", Changed: 1, Untracked: 2},
+		{ContainerPath: p("local"), URL: "https://example.com/fork.git", Branch: "main", Untracked: 1, Unpushed: 1},
+		{ContainerPath: p("stashed"), URL: origin, Branch: "main", Upstream: "origin/main", Stashes: 1},
+		{ContainerPath: p("worktree"), Branch: "wt", Unpushed: 1},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("scan\n got %+v\nwant %+v", got, want)
 	}
 }

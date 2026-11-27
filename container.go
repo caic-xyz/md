@@ -2,7 +2,7 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
-// Container lifecycle, configuration, and Git synchronization.
+// Container lifecycle, configuration, Git synchronization, and unmapped repository detection.
 
 package md
 
@@ -1960,6 +1960,23 @@ func (c *Container) Purge(ctx context.Context, stdout, stderr io.Writer) error {
 	}
 	_, _ = fmt.Fprintf(stdout, "Removed %s\n", c.Name)
 	return retErr
+}
+
+// UnmappedRepos lists the Git repositories directly in /home/user/src that
+// are not a mapped repository's ContainerPath. It reports no nested
+// repository or submodule. It needs a running container and makes one SSH
+// round trip.
+func (c *Container) UnmappedRepos(ctx context.Context) ([]UnmappedRepo, error) {
+	args := make([]string, 0, 5+len(c.Repos))
+	args = append(args, "bash", "-c", unmappedReposScript, "_", unmappedReposRoot)
+	for i := range c.Repos {
+		args = append(args, path.Clean(c.Repos[i].ContainerPath))
+	}
+	out, err := c.runCmd(ctx, "", c.SSHCommand(nil, shellQuoteArgs(args)))
+	if err != nil {
+		return nil, fmt.Errorf("scan unmapped repositories: %w", err)
+	}
+	return parseUnmappedRepos(out)
 }
 
 // DiscoverSubmodules discovers the declared, initialized submodule tree below
@@ -5932,6 +5949,166 @@ func (c *Container) sendEnv(ctx context.Context, stdout io.Writer, opts *StartOp
 		return fmt.Errorf("copying .env: %w\n%s", err, out)
 	}
 	return nil
+}
+
+// UnmappedRepo is a Git repository inside a container that no mapped
+// repository contains, such as a clone that a coding agent made itself. md
+// synchronizes only mapped repositories, so purging the container destroys
+// this repository and its work.
+type UnmappedRepo struct {
+	// ContainerPath is the absolute repository path inside the container.
+	ContainerPath string
+	// Error is set when Git cannot inspect the repository. The other fields
+	// are then zero.
+	Error string
+	// URL is the URL of the origin remote. Without origin, it is the URL of
+	// the checked-out branch's remote, then of the first remote. Empty when
+	// the repository has no remote.
+	URL string
+	// Branch is the checked-out branch. Empty when HEAD is detached.
+	Branch string
+	// Upstream is the checked-out branch's upstream, e.g. "origin/main".
+	// Empty when the branch has none or the upstream ref does not exist.
+	Upstream string
+	// Changed is the number of tracked paths with staged or unstaged changes.
+	Changed int
+	// Untracked is the number of untracked, non-ignored paths. An untracked
+	// directory counts once.
+	Untracked int
+	// Ahead is the number of HEAD commits not in Upstream.
+	Ahead int
+	// Unpushed is the number of commits reachable from HEAD or a local
+	// branch and from no remote-tracking ref. It also counts commits of
+	// repositories without a remote or upstream.
+	Unpushed int
+	// Stashes is the number of stash entries.
+	Stashes int
+}
+
+// AtRisk reports whether purging the container loses work in the
+// repository: uncommitted or untracked changes, commits on no remote-tracking
+// ref, or stash entries. A repository Git cannot inspect is at risk.
+//
+// Ahead alone is not at risk: a remote-tracking ref other than the upstream
+// can hold those commits.
+func (u *UnmappedRepo) AtRisk() bool {
+	return u.Error != "" || u.Changed > 0 || u.Untracked > 0 || u.Unpushed > 0 || u.Stashes > 0
+}
+
+// unmappedReposRoot is the container directory that holds the repositories.
+const unmappedReposRoot = "/home/user/src"
+
+// unmappedReposFields is the number of fields of one unmappedReposScript record.
+const unmappedReposFields = 10
+
+// unmappedReposScript lists the Git repositories directly in the directory
+// "$1" and skips the directories given as the remaining arguments without
+// inspecting them. A directory with a .git entry, a directory or a worktree
+// file, is a repository. Symbolic links are not followed. Git takes no optional lock, so the scan does not
+// make a concurrent Git command fail on index.lock.
+//
+// Each repository produces unmappedReposFields NUL-terminated fields, in the
+// order of the UnmappedRepo fields. A repository that Git cannot inspect has
+// an error message and empty or zero fields.
+//
+//nolint:dupword // The script repeats shell keywords and empty fields; the autofix breaks it.
+const unmappedReposScript = `set -o pipefail
+shopt -s nullglob dotglob
+export GIT_OPTIONAL_LOCKS=0
+root=$1
+shift
+declare -A skip
+for dir in "$@"; do
+	skip[$dir]=1
+done
+emit() { printf '%s\0' "$@"; }
+# fail reports the repository "$dir" of the calling inspect as uninspectable.
+fail() { emit "$dir" "$1" '' '' '' 0 0 0 0 0; }
+count_status() {
+	local rec changed=0 untracked=0
+	while IFS= read -r -d '' rec; do
+		case $rec in
+		'??'*) untracked=$((untracked + 1)) ;;
+		*) changed=$((changed + 1)) ;;
+		esac
+	done
+	printf '%d %d' "$changed" "$untracked"
+}
+inspect() {
+	local dir=$1 err branch remote url upstream counts changed untracked ahead=0 unpushed stashes=0 tips=(HEAD --branches)
+	if ! err=$(git -C "$dir" rev-parse --git-dir 2>&1 >/dev/null); then
+		fail "${err:-git rev-parse failed}"
+		return
+	fi
+	branch=$(git -C "$dir" symbolic-ref --quiet --short HEAD) || branch=
+	if ! url=$(git -C "$dir" remote get-url origin 2>/dev/null); then
+		url=
+		remote=
+		if [ -n "$branch" ]; then
+			remote=$(git -C "$dir" config --get "branch.$branch.remote") || remote=
+		fi
+		if [ -z "$remote" ] || [ "$remote" = . ]; then
+			remote=$(git -C "$dir" remote | head -n 1) || remote=
+		fi
+		if [ -n "$remote" ]; then
+			url=$(git -C "$dir" remote get-url "$remote" 2>/dev/null) || url=
+		fi
+	fi
+	upstream=$(git -C "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null) || upstream=
+	if ! counts=$(git -C "$dir" status --porcelain=v1 -z --no-renames --untracked-files=normal 2>/dev/null | count_status); then
+		fail 'git status failed'
+		return
+	fi
+	read -r changed untracked <<<"$counts"
+	if [ -n "$upstream" ] && ! ahead=$(git -C "$dir" rev-list --count '@{upstream}..HEAD' 2>/dev/null); then
+		fail 'git rev-list @{upstream}..HEAD failed'
+		return
+	fi
+	if ! git -C "$dir" rev-parse --quiet --verify HEAD >/dev/null; then
+		tips=(--branches)
+	fi
+	if ! unpushed=$(git -C "$dir" rev-list --count "${tips[@]}" --not --remotes 2>/dev/null); then
+		fail 'git rev-list --branches --not --remotes failed'
+		return
+	fi
+	if git -C "$dir" rev-parse --quiet --verify refs/stash >/dev/null &&
+		! stashes=$(git -C "$dir" rev-list --walk-reflogs --count refs/stash 2>/dev/null); then
+		fail 'git rev-list --walk-reflogs refs/stash failed'
+		return
+	fi
+	emit "$dir" '' "$url" "$branch" "$upstream" "$changed" "$untracked" "$ahead" "$unpushed" "$stashes"
+}
+for sub in "$root"/*/; do
+	sub=${sub%/}
+	if [ ! -L "$sub" ] && [ -e "$sub/.git" ] && [ -z "${skip[$sub]:-}" ]; then
+		inspect "$sub"
+	fi
+done
+`
+
+// parseUnmappedRepos parses unmappedReposScript output.
+func parseUnmappedRepos(out string) ([]UnmappedRepo, error) {
+	if out == "" {
+		return nil, nil
+	}
+	fields := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
+	if len(fields)%unmappedReposFields != 0 {
+		return nil, fmt.Errorf("unmapped repository scan: %d fields is not a multiple of %d", len(fields), unmappedReposFields)
+	}
+	var repos []UnmappedRepo
+	for rec := range slices.Chunk(fields, unmappedReposFields) {
+		p := rec[0]
+		u := UnmappedRepo{ContainerPath: p, Error: rec[1], URL: rec[2], Branch: rec[3], Upstream: rec[4]}
+		for i, dst := range []*int{&u.Changed, &u.Untracked, &u.Ahead, &u.Unpushed, &u.Stashes} {
+			n, err := strconv.Atoi(rec[5+i])
+			if err != nil {
+				return nil, fmt.Errorf("unmapped repository scan: %s: %w", p, err)
+			}
+			*dst = n
+		}
+		repos = append(repos, u)
+	}
+	return repos, nil
 }
 
 // forkSyncPointCommands records the fork's committed branch tips as fresh

@@ -634,6 +634,48 @@ func TestDiffCommandError(t *testing.T) {
 	})
 }
 
+func TestCheckUnmappedRepos(t *testing.T) {
+	t.Parallel()
+	clean := md.UnmappedRepo{ContainerPath: "/home/user/src/ref", URL: "https://example.com/ref.git", Branch: "main", Upstream: "origin/main", Ahead: 1}
+	work := md.UnmappedRepo{ContainerPath: "/home/user/src/work dir", Branch: "fix", Changed: 1, Unpushed: 2}
+	wantRisk := "Unmapped repositories in md-x with work at risk:\n" +
+		"- /home/user/src/work dir: branch fix, no upstream, 1 changed, 2 unpushed commits\n" +
+		"- /home/user/src/broken: cannot inspect: fatal: bad object HEAD\n" +
+		"Unmapped clean repositories in md-x: /home/user/src/ref\n"
+	broken := md.UnmappedRepo{ContainerPath: "/home/user/src/broken", Error: "fatal: bad object HEAD"}
+	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
+		for name, tc := range map[string]struct {
+			repos []md.UnmappedRepo
+			force bool
+			want  string
+		}{
+			"none":  {},
+			"clean": {repos: []md.UnmappedRepo{clean}, want: "Unmapped clean repositories in md-x: /home/user/src/ref\n"},
+			"force": {repos: []md.UnmappedRepo{clean, work, broken}, force: true, want: wantRisk},
+		} {
+			var out bytes.Buffer
+			if err := checkUnmappedRepos(&out, "md-x", tc.repos, tc.force); err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+			if out.String() != tc.want {
+				t.Errorf("%s: output\n%q\nwant\n%q", name, out.String(), tc.want)
+			}
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		t.Parallel()
+		var out bytes.Buffer
+		err := checkUnmappedRepos(&out, "md-x", []md.UnmappedRepo{clean, work, broken}, false)
+		if err == nil || !strings.Contains(err.Error(), "-force") {
+			t.Errorf("error = %v, want refusal naming -force", err)
+		}
+		if out.String() != wantRisk {
+			t.Errorf("output\n%q\nwant\n%q", out.String(), wantRisk)
+		}
+	})
+}
+
 func TestCommitMessageTokensFromEnv(t *testing.T) {
 	t.Run("default", func(t *testing.T) {
 		t.Setenv("GIT_DESC_TOKENS", "")

@@ -245,6 +245,17 @@ An interrupted rebase leaves the container's HEAD detached. `md diff` then
 recovers the branch being rebased from Git's rebase state, so it still compares
 against that branch's integration point.
 
+### md purge
+
+`md purge` deletes the container with its checkouts. Only mapped repositories
+synchronize with the host, so a repository that an agent cloned under
+`/home/user/src` itself is lost. Before it purges a running container, `md
+purge` lists such unmapped repositories directly in `/home/user/src` and refuses
+when one has uncommitted or untracked changes, commits on no remote-tracking
+ref, or stash entries. Pass `-force` to purge anyway. A stopped container is
+purged without the check. Library callers get the same list from
+[`Container.UnmappedRepos`](../container.go).
+
 ## Operating on a submodule
 
 Run `md diff`, `md pull`, or `md push` inside an initialized submodule, or

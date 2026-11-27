@@ -1333,6 +1333,7 @@ func (a *app) cmdPurge(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("purge", flag.ExitOnError)
 	verbose := addVerboseFlag(fs)
 	cf := addContainerFlags(fs, false)
+	force := fs.Bool("force", false, "Purge even when unmapped repositories in the container have work at risk")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1351,13 +1352,84 @@ func (a *app) cmdPurge(ctx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("no container named %s", name)
 		}
-		return ct.Purge(ctx, os.Stdout, os.Stderr)
+		return purge(ctx, ct, *force)
 	}
 	ct, _, err := a.findContainerAndRepo(ctx, cf, "purge")
 	if err != nil {
 		return err
 	}
+	return purge(ctx, ct, *force)
+}
+
+// purge purges ct unless a repository cloned inside it outside the mapped
+// repositories holds work at risk and force is false. A stopped container, or
+// one that cannot be scanned, is purged without the check.
+func purge(ctx context.Context, ct *md.Container, force bool) error {
+	if ct.State == "running" {
+		repos, err := ct.UnmappedRepos(ctx)
+		if err != nil {
+			slog.WarnContext(ctx, "md", "msg", "cannot check for unmapped repositories, purging anyway", "err", err)
+		} else if err := checkUnmappedRepos(os.Stderr, ct.Name, repos, force); err != nil {
+			return err
+		}
+	}
 	return ct.Purge(ctx, os.Stdout, os.Stderr)
+}
+
+// checkUnmappedRepos lists on w the unmapped repositories that purging the
+// container named name deletes. It returns an error when one has work at risk
+// and force is false.
+func checkUnmappedRepos(w io.Writer, name string, repos []md.UnmappedRepo, force bool) error {
+	var clean []string
+	atRisk := 0
+	for i := range repos {
+		u := &repos[i]
+		if !u.AtRisk() {
+			clean = append(clean, u.ContainerPath)
+			continue
+		}
+		if atRisk == 0 {
+			_, _ = fmt.Fprintf(w, "Unmapped repositories in %s with work at risk:\n", name)
+		}
+		atRisk++
+		_, _ = fmt.Fprintf(w, "- %s: %s\n", u.ContainerPath, describeUnmappedRepo(u))
+	}
+	if len(clean) != 0 {
+		_, _ = fmt.Fprintf(w, "Unmapped clean repositories in %s: %s\n", name, strings.Join(clean, ", "))
+	}
+	if atRisk != 0 && !force {
+		return fmt.Errorf("refusing to purge %s: save the work at risk listed above or pass -force", name)
+	}
+	return nil
+}
+
+// describeUnmappedRepo summarizes the checkout and the work at risk of u.
+func describeUnmappedRepo(u *md.UnmappedRepo) string {
+	if u.Error != "" {
+		return "cannot inspect: " + u.Error
+	}
+	var parts []string
+	if u.URL != "" {
+		parts = append(parts, u.URL)
+	}
+	switch {
+	case u.Branch == "":
+		parts = append(parts, "detached HEAD")
+	case u.Upstream == "":
+		parts = append(parts, "branch "+u.Branch+", no upstream")
+	default:
+		parts = append(parts, "branch "+u.Branch+" tracking "+u.Upstream)
+	}
+	add := func(n int, what string) {
+		if n != 0 {
+			parts = append(parts, strconv.Itoa(n)+" "+what)
+		}
+	}
+	add(u.Changed, "changed")
+	add(u.Untracked, "untracked")
+	add(u.Unpushed, "unpushed commits")
+	add(u.Stashes, "stashes")
+	return strings.Join(parts, ", ")
 }
 
 func (a *app) cmdPush(ctx context.Context, args []string) error {
