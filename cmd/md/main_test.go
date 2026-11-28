@@ -776,6 +776,8 @@ func TestFindContainerAndRepoPodman(t *testing.T) {
 		t.Fatal(err)
 	}
 	ct.Repos[0].GitRoot = g.Root
+	// Discovery reads the path from the label but never accesses the container checkout.
+	ct.Repos[0].ContainerPath = "/home/user/src/host"
 	data, err := json.Marshal(ct.Repos)
 	if err != nil {
 		t.Fatal(err)
