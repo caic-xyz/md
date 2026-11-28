@@ -1616,12 +1616,22 @@ CMD ["/root/start.sh"]
 			if got := runSmokeContainerGit(t, ct, cp, "show", "HEAD:work.txt"); got != "host work" {
 				t.Fatalf("pushed content %q", got)
 			}
-			assertSmokeContainerNoDiff(t, ct, target)
+			assertSmokeContainerNoDiff(t, ct, RepoTarget{Submodule: target.Submodule, Branch: "main"})
+			// The plain diff compares against the superproject's committed gitlink.
+			diff.Reset()
+			diffOpts := &DiffOpts{Args: []string{"--exit-code", "--name-status"}}
+			if err := ct.Diff(ctx, &diff, os.Stderr, target, diffOpts); !errors.Is(err, ErrDiffFound) {
+				t.Fatalf("diff against the previous gitlink: got %v, want ErrDiffFound", err)
+			}
+			if got := diff.String(); got != "M\twork.txt\n" {
+				t.Fatalf("diff against the previous gitlink: got %q, want a modification to work.txt", got)
+			}
 			// A superproject push refreshes child cached upstreams while
 			// preserving their branches and independent integration points.
 			hostTip := runSmokeGit(t, ctx, hm, "rev-parse", "HEAD")
 			runSmokeGit(t, ctx, hm, "update-ref", "refs/remotes/origin/main", hostTip)
 			runSmokeGit(t, ctx, root, "commit", "-qam", "updated child gitlink")
+			assertSmokeContainerNoDiff(t, ct, target)
 			childBase := runSmokeContainerGit(t, ct, cp, "rev-parse", containerSyncRefPrefix+"main")
 			if _, err := ct.Push(ctx, os.Stdout, os.Stderr, RepoTarget{}); err != nil {
 				t.Fatal(err)
