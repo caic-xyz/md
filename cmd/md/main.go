@@ -63,17 +63,9 @@ func addVerboseFlag(fs *flag.FlagSet) *bool {
 	return v
 }
 
-// initLogging configures the default slog handler based on the verbose flag.
-func initLogging(verbose bool) {
-	level := slog.LevelWarn
-	if verbose {
-		level = slog.LevelDebug
-	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
-}
-
 func mainImpl() (retErr error) {
-	a := &app{}
+	a := newApp(os.Stderr)
+	slog.SetDefault(a.logger)
 	defer func() {
 		retErr = errors.Join(retErr, a.Close())
 	}()
@@ -90,7 +82,7 @@ func mainImpl() (retErr error) {
 		}
 		return err
 	}
-	initLogging(*preVerbose)
+	a.enableVerbose(*preVerbose)
 	a.controlMasterEnabled = *preControlMaster && runtime.GOOS != "windows"
 	remaining := pre.Args()
 
@@ -224,44 +216,67 @@ func (cf *containerFlags) baseImage() (string, error) {
 }
 
 type app struct {
+	logger               *slog.Logger
+	logLevel             *slog.LevelVar
 	runtimeOverride      md.Runtime
 	controlMasterEnabled bool
-	client               *md.Client
+	clients              []*md.Client
+}
+
+func newApp(stderr io.Writer) *app {
+	level := new(slog.LevelVar)
+	level.Set(slog.LevelWarn)
+	return &app{
+		logger:   slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level})),
+		logLevel: level,
+	}
 }
 
 func (a *app) Close() error {
-	if a.client == nil {
-		return nil
+	errs := make([]error, 0, len(a.clients))
+	for _, c := range a.clients {
+		errs = append(errs, c.Close())
 	}
-	return a.client.Close()
+	return errors.Join(errs...)
+}
+
+func (a *app) enableVerbose(verbose bool) {
+	if verbose {
+		a.logLevel.Set(slog.LevelDebug)
+	}
 }
 
 func (a *app) newClient() (*md.Client, error) {
-	if a.client != nil {
-		return a.client, nil
-	}
-	logger := slog.Default()
 	var rt containers.Runtime
 	if a.runtimeOverride != md.RuntimeAuto {
 		var err error
-		rt, err = containers.New(string(a.runtimeOverride), slog.Default(), nil)
+		rt, err = containers.New(string(a.runtimeOverride), a.logger, nil)
 		if err != nil {
 			return nil, err
 		}
 	}
-	c, err := md.New(logger, rt, os.Stdout)
+	return a.clientForRuntime(rt)
+}
+
+func (a *app) clientForRuntime(rt containers.Runtime) (*md.Client, error) {
+	for _, c := range a.clients {
+		if rt == nil || c.Runtime.Name() == rt.Name() {
+			return c, nil
+		}
+	}
+	c, err := md.New(a.logger, rt, os.Stdout)
 	if err != nil {
 		return nil, err
 	}
 	c.ControlMaster = a.controlMasterEnabled
 	c.GithubToken = os.Getenv("GITHUB_TOKEN")
-	a.client = c
+	a.clients = append(a.clients, c)
 	return c, nil
 }
 
 func (a *app) availableRuntimes() ([]containers.Runtime, error) {
 	if a.runtimeOverride != md.RuntimeAuto {
-		rt, err := containers.New(string(a.runtimeOverride), slog.Default(), nil)
+		rt, err := containers.New(string(a.runtimeOverride), a.logger, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -274,7 +289,7 @@ func (a *app) availableRuntimes() ([]containers.Runtime, error) {
 		if err != nil {
 			continue
 		}
-		rt, err := containers.New(path, slog.Default(), nil)
+		rt, err := containers.New(path, a.logger, nil)
 		if err != nil {
 			return nil, fmt.Errorf("creating %s runtime: %w", name, err)
 		}
@@ -286,16 +301,12 @@ func (a *app) availableRuntimes() ([]containers.Runtime, error) {
 	return runtimes, nil
 }
 
-// findContainerAndRepo searches all containers for one that contains the
-// repo identified by cf (defaults to cwd). Returns the container and the
-// index of the matched repo within it. If cf.branch is set, it is used to
-// disambiguate when multiple containers share the same git root. command is
-// the calling subcommand and is used only for recovery guidance.
+// findContainerAndRepo finds the container and repository index for the
+// requested checkout and branch, defaulting to the current ones. Automatic
+// mode searches all installed runtimes. command identifies the subcommand
+// for submodule handling and recovery guidance.
 func (a *app) findContainerAndRepo(ctx context.Context, cf *containerFlags, command string) (*md.Container, int, error) {
-	c, err := a.newClient()
-	if err != nil {
-		return nil, 0, err
-	}
+	var err error
 	var searchPath string
 	if cf.repo != nil && *cf.repo != "" {
 		searchPath = *cf.repo
@@ -305,7 +316,7 @@ func (a *app) findContainerAndRepo(ctx context.Context, cf *containerFlags, comm
 			return nil, 0, err
 		}
 	}
-	g, err := git.RootDir(ctx, searchPath, c.Logger)
+	g, err := git.RootDir(ctx, searchPath, a.logger)
 	if err != nil {
 		return nil, 0, fmt.Errorf("not in a git repository: %w", err)
 	}
@@ -326,14 +337,41 @@ func (a *app) findContainerAndRepo(ctx context.Context, cf *containerFlags, comm
 			return nil, 0, err
 		}
 	}
-	cts, err := c.List(ctx)
+	runtimes, err := a.availableRuntimes()
 	if err != nil {
 		return nil, 0, err
+	}
+	// Client setup can write the shared SSH keys and configuration.
+	clients := make([]*md.Client, 0, len(runtimes))
+	for _, rt := range runtimes {
+		c, err := a.clientForRuntime(rt)
+		if err != nil {
+			return nil, 0, err
+		}
+		clients = append(clients, c)
+	}
+	lists := make([][]*md.Container, len(clients))
+	listErrs := make([]error, len(clients))
+	var wg sync.WaitGroup
+	for i, c := range clients {
+		wg.Go(func() {
+			found, err := c.List(ctx)
+			if err != nil {
+				listErrs[i] = fmt.Errorf("listing %s containers: %w", c.Runtime.Name(), err)
+				return
+			}
+			lists[i] = found
+		})
+	}
+	wg.Wait()
+	var cts []*md.Container
+	for _, list := range lists {
+		cts = append(cts, list...)
 	}
 	roots := append([]string{g.Root}, superprojects...)
 	branches := map[string]string{g.Root: branch}
 	for _, root := range superprojects {
-		parent := &git.Checkout{Root: root, Logger: c.Logger}
+		parent := &git.Checkout{Root: root, Logger: a.logger}
 		branches[root], err = parent.RunGit(ctx, "branch", "--show-current")
 		if err != nil {
 			return nil, 0, err
@@ -361,6 +399,9 @@ func (a *app) findContainerAndRepo(ctx context.Context, cf *containerFlags, comm
 	}
 	switch len(matched) {
 	case 0:
+		if err := errors.Join(listErrs...); err != nil {
+			return nil, 0, err
+		}
 		branchExists := false
 		if branch != "" {
 			branchExists, err = g.RefExists(ctx, "refs/heads/"+branch)
@@ -370,16 +411,25 @@ func (a *app) findContainerAndRepo(ctx context.Context, cf *containerFlags, comm
 		}
 		return nil, 0, noMatchingContainerError(g.Root, branch, branchExists, command, cts)
 	case 1:
-		return matched[0], matchedIdx[0], nil
+		ct := matched[0]
+		// SSH configuration and Git remotes share a name across runtimes.
+		for _, other := range cts {
+			if other.Name == ct.Name && other.Runtime.Name() != ct.Runtime.Name() {
+				return nil, 0, fmt.Errorf("container name %q is shared by %s and %s and has a shared SSH alias",
+					ct.Name, ct.Runtime.Name(), other.Runtime.Name())
+			}
+		}
+		return ct, matchedIdx[0], nil
 	default:
 		names := make([]string, len(matched))
 		for i, ct := range matched {
-			names[i] = ct.Name
+			names[i] = ct.Runtime.Name() + ":" + ct.Name
 		}
 		if len(superprojects) != 0 {
-			return nil, 0, fmt.Errorf("multiple containers match submodule %s: %s; check out the desired mapped branch in its superproject", g.Root, strings.Join(names, ", "))
+			return nil, 0, fmt.Errorf("multiple containers match submodule %s: %s; "+
+				"use --runtime or check out the desired mapped branch in its superproject", g.Root, strings.Join(names, ", "))
 		}
-		return nil, 0, fmt.Errorf("multiple containers match %s: %s; use -branch to disambiguate", g.Root, strings.Join(names, ", "))
+		return nil, 0, fmt.Errorf("multiple containers match %s: %s; use --runtime or -branch to disambiguate", g.Root, strings.Join(names, ", "))
 	}
 }
 
@@ -662,7 +712,7 @@ func (a *app) cmdStart(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	if err := checkArgs(fs, 0); err != nil {
 		return err
 	}
@@ -851,7 +901,7 @@ func (a *app) cmdRun(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	extra := fs.Args()
 	if len(extra) == 0 {
 		return errors.New("no command specified")
@@ -1105,7 +1155,7 @@ func (a *app) cmdList(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	if err := checkArgs(fs, 0); err != nil {
 		return err
 	}
@@ -1128,7 +1178,7 @@ func (a *app) cmdList(ctx context.Context, args []string) error {
 		var statsErr error
 		allStats, statsErr = c.Runtime.StatsAll(ctx, names)
 		if statsErr != nil {
-			slog.WarnContext(ctx, "md", "msg", "fetching container stats", "err", statsErr)
+			a.logger.WarnContext(ctx, "fetching container stats", "err", statsErr)
 		}
 	}
 
@@ -1257,7 +1307,7 @@ func (a *app) cmdStop(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	if err := checkArgs(fs, 1); err != nil {
 		return err
 	}
@@ -1286,7 +1336,7 @@ func (a *app) cmdPurge(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	if err := checkArgs(fs, 1); err != nil {
 		return err
 	}
@@ -1318,7 +1368,7 @@ func (a *app) cmdPush(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	if err := checkArgs(fs, 0); err != nil {
 		return err
 	}
@@ -1383,7 +1433,7 @@ func (a *app) cmdPull(ctx context.Context, args []string) (retErr error) {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	if err := checkArgs(fs, 0); err != nil {
 		return err
 	}
@@ -1405,10 +1455,10 @@ func (a *app) cmdPull(ctx context.Context, args []string) (retErr error) {
 			}
 		}
 		if err == nil {
-			p, err = newProvider(ctx, os.Getenv("ASK_PROVIDER"), os.Getenv("ASK_MODEL"), os.Getenv("ASK_REMOTE"), apiKey)
+			p, err = newProvider(ctx, a.logger, os.Getenv("ASK_PROVIDER"), os.Getenv("ASK_MODEL"), os.Getenv("ASK_REMOTE"), apiKey)
 		}
 		if err != nil {
-			slog.WarnContext(ctx, "md", "msg", "failed to initialize provider", "err", err)
+			a.logger.WarnContext(ctx, "failed to initialize provider", "err", err)
 		}
 	}
 	if p != nil {
@@ -1483,7 +1533,7 @@ func (a *app) cmdDiff(ctx context.Context, args []string) error {
 	if err := fs.Parse(mdArgs); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	exitOnDiff := slices.Contains(gitArgs, "--exit-code") || slices.Contains(gitArgs, "--quiet")
 	ct, repoIdx, err := a.findContainerAndRepo(ctx, cf, "diff")
 	if err != nil {
@@ -1604,7 +1654,7 @@ func (a *app) cmdFork(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	if err := checkArgs(fs, 0); err != nil {
 		return err
 	}
@@ -1729,7 +1779,7 @@ func (a *app) cmdVNC(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	if err := checkArgs(fs, 1); err != nil {
 		return err
 	}
@@ -1801,7 +1851,7 @@ func (a *app) cmdSudoPassword(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	if err := checkArgs(fs, 1); err != nil {
 		return err
 	}
@@ -1843,7 +1893,7 @@ func (a *app) cmdBuildImage(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	if err := checkArgs(fs, 0); err != nil {
 		return err
 	}
@@ -1861,7 +1911,7 @@ func (a *app) cmdPrune(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	initLogging(*verbose)
+	a.enableVerbose(*verbose)
 	if err := checkArgs(fs, 0); err != nil {
 		return err
 	}
@@ -1871,7 +1921,7 @@ func (a *app) cmdPrune(ctx context.Context, args []string) error {
 	}
 	var errs []error
 	for _, rt := range runtimes {
-		client := &md.Client{Logger: slog.Default(), Runtime: rt}
+		client := &md.Client{Logger: a.logger, Runtime: rt}
 		names, err := client.PruneImages(ctx, os.Stdout, os.Stderr)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("pruning %s: %w", rt.Name(), err))
@@ -2299,7 +2349,7 @@ func newClosedOnError(ctx context.Context, cfg providers.Config, opts ...genai.P
 	return p, nil
 }
 
-func newProvider(ctx context.Context, provider, model, remote, apiKey string) (genai.Provider, error) {
+func newProvider(ctx context.Context, logger *slog.Logger, provider, model, remote, apiKey string) (genai.Provider, error) {
 	m := genai.ProviderOptionModel(model)
 	if m == "" {
 		m = genai.ModelCheap
@@ -2338,7 +2388,7 @@ func newProvider(ctx context.Context, provider, model, remote, apiKey string) (g
 		}
 		c, err := newClosedOnError(ctx, cfg, m)
 		if err != nil {
-			slog.DebugContext(ctx, "md", "msg", "provider skipped", "provider", name, "error", err)
+			logger.DebugContext(ctx, "provider skipped", "provider", name, "err", err)
 			continue
 		}
 		return c, nil

@@ -108,9 +108,15 @@ func runFakeDiffSSH(ctx context.Context, args []string) int {
 }
 
 func runFakeDiffRuntime(args []string) int {
-	if len(args) > 0 && args[0] == "ps" && os.Getenv("MD_TEST_CONTAINER_LIST") != "" {
-		_, _ = fmt.Fprintln(os.Stdout, os.Getenv("MD_TEST_CONTAINER_LIST"))
-		return 0
+	if len(args) > 0 && args[0] == "ps" {
+		key := "MD_TEST_CONTAINER_LIST"
+		if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "podman" {
+			key = "MD_TEST_PODMAN_LIST"
+		}
+		if list := os.Getenv(key); list != "" {
+			_, _ = fmt.Fprintln(os.Stdout, list)
+			return 0
+		}
 	}
 	if len(args) == 2 && args[0] == "inspect" && args[1] == "md-test" {
 		_, _ = fmt.Fprintln(os.Stdout, `[{"Name":"/md-test","Id":"ctr","Image":"sha256:image","Platform":"linux","Config":{"Image":"base:latest","Labels":{}},"State":{"Status":"running"}}]`)
@@ -139,7 +145,7 @@ func TestCmdPrune(t *testing.T) {
 	t.Setenv(fakePruneRuntimeEnv, "1")
 	t.Setenv(fakePruneRuntimeLogEnv, logPath)
 	t.Setenv("PATH", dir)
-	if err := (&app{}).cmdPrune(t.Context(), nil); err != nil {
+	if err := newApp(io.Discard).cmdPrune(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	log, err := os.ReadFile(logPath) //nolint:gosec // logPath is generated in a private test directory.
@@ -651,9 +657,10 @@ func TestCommitMessageTokensFromEnv(t *testing.T) {
 	})
 }
 
-func TestCmdDiff(t *testing.T) { //nolint:paralleltest // environment selects re-entered fake executables.
-	t.Run("quiet_setup_failure_exits_two", func(t *testing.T) { //nolint:paralleltest // initLogging mutates the global logger.
-		a := &app{client: &md.Client{Logger: testLogger(t)}}
+func TestCmdDiff(t *testing.T) { //nolint:tparallel // Sibling subtests set process environment.
+	t.Run("quiet_setup_failure_exits_two", func(t *testing.T) {
+		t.Parallel()
+		a := newApp(io.Discard)
 		err := a.cmdDiff(t.Context(), []string{"-repo=" + t.TempDir(), "--quiet"})
 		exitErr, ok := errors.AsType[*exitCodeError](err)
 		if !ok || exitErr.code != 2 || !strings.Contains(err.Error(), "not in a git repository") {
@@ -762,6 +769,67 @@ func setupCmdDiffContainer(t *testing.T, repoCount int) (ct *md.Container, logPa
 	return ct, logPath
 }
 
+func TestFindContainerAndRepoPodman(t *testing.T) {
+	ct, _ := setupCmdDiffContainer(t, 1)
+	g, err := git.RootDir(t.Context(), ct.Repos[0].GitRoot, ct.Logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct.Repos[0].GitRoot = g.Root
+	data, err := json.Marshal(ct.Repos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := json.Marshal(map[string]string{
+		"Names": ct.Name, "State": "running", "Labels": "md.repos=" + base64.StdEncoding.EncodeToString(data),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dockerPath, err := exec.LookPath("docker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	podmanPath := filepath.Join(filepath.Dir(dockerPath), "podman"+filepath.Ext(dockerPath))
+	if err := copyTestExecutable(dockerPath, podmanPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", ct.Home)
+	t.Setenv("USERPROFILE", ct.Home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(ct.Home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(ct.Home, ".local", "share"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(ct.Home, ".local", "state"))
+	t.Setenv(fakeDiffRuntimeEnv, "1")
+	t.Setenv("MD_TEST_PODMAN_LIST", string(list))
+	a := newApp(io.Discard)
+	t.Cleanup(func() {
+		if err := a.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	cf := &containerFlags{repo: &g.Root}
+	t.Run("valid", func(t *testing.T) {
+		// The fake Docker daemon fails its list call. The Podman match still wins.
+		t.Setenv("MD_TEST_CONTAINER_LIST", "")
+		found, idx, err := a.findContainerAndRepo(t.Context(), cf, "diff")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found.Runtime.Name() != "podman" || found.Name != ct.Name || idx != 0 {
+			t.Fatalf("found %s:%s repo %d, want podman:%s repo 0", found.Runtime.Name(), found.Name, idx, ct.Name)
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		// A Docker container with the same name has a conflicting SSH alias,
+		// even when its repository does not match.
+		t.Setenv("MD_TEST_CONTAINER_LIST", `{"Names":"md-test","State":"running"}`)
+		_, _, err := a.findContainerAndRepo(t.Context(), cf, "diff")
+		if err == nil || !strings.Contains(err.Error(), "shared SSH alias") {
+			t.Fatalf("findContainerAndRepo() = %v, want shared SSH alias error", err)
+		}
+	})
+}
+
 func TestFindContainerAndRepoSubmodule(t *testing.T) {
 	ct, _ := setupCmdDiffContainer(t, 1)
 	// md start records the root Git reports, which resolves symlinks and
@@ -789,7 +857,9 @@ func TestFindContainerAndRepoSubmodule(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("MD_TEST_CONTAINER_LIST", string(list))
-	a := &app{client: ct.Client}
+	a := newApp(io.Discard)
+	a.runtimeOverride = md.RuntimeDocker
+	a.clients = []*md.Client{ct.Client}
 	branch := "module"
 	cf := &containerFlags{repo: &hm, branch: &branch}
 	found, idx, err := a.findContainerAndRepo(t.Context(), cf, "diff")
@@ -1115,7 +1185,7 @@ func TestNewProvider(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	p, err := newProvider(t.Context(), "openaicompatible", "test-model", server.URL, apiKey)
+	p, err := newProvider(t.Context(), testLogger(t), "openaicompatible", "test-model", server.URL, apiKey)
 	if err != nil {
 		t.Fatal(err)
 	}
