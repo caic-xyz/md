@@ -64,10 +64,9 @@ remote. It holds:
 Several subtleties follow.
 
 The mirrored remote refs make `git rebase origin/main` work inside the
-container with no network and no credentials. Every command below re-pushes
-them from your checkout before doing its own work, so they are as fresh as your
-host checkout, and no fresher: fetch on the host first when a task needs the
-latest remote state.
+container with no network and no credentials. Branch-based commands re-push
+them from your checkout before doing their own work. Fetch on the host first
+when a task needs the latest remote state.
 
 The integration point is a ref, not a recorded commit ID, so it keeps its commit
 reachable. An agent that amends, resets or rebases its branch does not destroy
@@ -221,12 +220,13 @@ branches do not.
 
 `md diff` reports the checked-out container branch's changes since its
 integration point, including uncommitted and untracked files. `md diff -full`
-reports the whole branch from its upstream merge base instead.
+reports the whole branch from its upstream merge base. A plain diff in a
+submodule uses the superproject pin described below.
 
-It moves no branch on either side. Like every command it re-pushes the cached
-remote refs, and it first checks that every mapped branch still exists on the
-host with the same upstream the container records; on a mismatch it stops and
-asks for `md pull` or `md push`, which reconfigure the container.
+For branch comparisons, md first checks that every mapped branch still exists
+on the host with the same upstream the container records. On a mismatch it
+asks for `md pull` or `md push`, which reconfigure the container. Otherwise it
+re-pushes the cached remote refs. Diff moves no branch on either side.
 
 Two cases make the base something other than the last integration point, and
 `md diff` says so on stderr:
@@ -253,10 +253,20 @@ submodule's superprojects, including nested submodules, and uses the same
 relative checkout path inside it. Submodule names need not match their paths.
 The submodule must already have been initialized in the container.
 
-These operations use the host submodule's current local branch and upstream.
-Use `-branch=<submodule-branch>` to select another local branch, including when
-host HEAD is detached. The enclosing mapped repository's current branch selects
-the container; ambiguous containers are reported without choosing one.
+The enclosing mapped repository's current branch selects the container.
+If several containers match, md reports them so you can disambiguate.
+
+Plain `md diff` compares the container submodule's working tree, including
+untracked files, against the commit pinned in the immediate host
+superproject's `HEAD`. It works with a detached HEAD or a local branch with
+no upstream. Staging a gitlink change leaves the comparison base at the
+committed pin until the superproject commit changes. If the pin is missing
+in the container, md transfers it from the host submodule.
+
+`md pull`, `md push`, and `md diff -full` use the host submodule's current
+local branch and upstream. Use `-branch=<submodule-branch>` to select another
+local branch, including when host HEAD is detached. A diff with an explicit
+`-branch` uses the branch comparison rules above.
 
 Provisioning transfers each available submodule's local branches, cached
 remote-tracking refs, selected tags, remotes, and branch upstream/push
@@ -264,13 +274,14 @@ configuration. Checkout uses the superproject's gitlink and requires no remote
 network access. Nested modules and names differing from checkout paths follow
 the same rules. A checkout failure aborts provisioning.
 
-The first selected operation configures the host-side submodule transport. Each
-transferred branch has its own integration point; detached work uses the
-submodule HEAD checked out by container provisioning. Containers created by an
-older md version must be recreated to establish these integration points. A detached
-container HEAD is included in `md diff`; `md pull` attaches it to the selected
-branch before committing and integrating its work, provided that branch is an
-ancestor of HEAD. Otherwise pull refuses and asks you to preserve the detached
+The first branch-based operation configures the host-side submodule transport.
+Each transferred branch has its own integration point. For a branch-based
+diff, detached container work uses the submodule HEAD checked out by container
+provisioning or advanced by a direct submodule push or pull. Containers
+created by an older md version must be recreated to establish these integration
+points for branch-based operations. `md pull` attaches detached container HEAD
+to the selected branch before committing and integrating its work, provided
+that branch is an ancestor of HEAD. Otherwise pull asks you to preserve the detached
 work and cherry-pick or merge it onto the selected branch. A successful push or pull
 advances the submodule's integration point independently of its superproject.
 Purging the container removes its submodule transport remotes too.

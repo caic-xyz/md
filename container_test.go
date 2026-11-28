@@ -2453,7 +2453,7 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			}
 			assertMappings()
 		}
-		target := RepoTarget{Submodule: "lib/dep"}
+		target := RepoTarget{Submodule: "lib/dep", Branch: "main"}
 		writeTestFile(t, filepath.Join(cm, "work.txt"), "container work\n")
 		var diff bytes.Buffer
 		if err := ct.Diff(ctx, &diff, io.Discard, target, &DiffOpts{Args: []string{"--name-only"}}); err != nil {
@@ -2511,6 +2511,7 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		// A new host branch can be pushed even when it was absent at startup.
 		runTestGit(t, ctx, hm, "switch", "-qc", "new-work")
 		runTestGit(t, ctx, hm, "branch", "--set-upstream-to=origin/main", "new-work")
+		target.Branch = ""
 		var missingBranch bytes.Buffer
 		if err := ct.Pull(ctx, io.Discard, &missingBranch, target, nil); err == nil || !strings.Contains(missingBranch.String(), "run md push") {
 			t.Fatalf("missing container branch pull: %v, %s", err, missingBranch.String())
@@ -2520,8 +2521,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		}
 		assertMappings()
 		runTestGit(t, ctx, hm, "switch", "-q", "--detach")
-		if err := ct.Diff(ctx, io.Discard, io.Discard, target, nil); err == nil || !strings.Contains(err.Error(), "use -branch") {
-			t.Fatalf("Diff with detached host and implicit branch = %v", err)
+		if err := ct.Diff(ctx, io.Discard, io.Discard, target, &DiffOpts{Full: true}); err == nil || !strings.Contains(err.Error(), "use -branch") {
+			t.Fatalf("Full diff with detached host and implicit branch = %v", err)
 		}
 		target.Branch = "new-work"
 		if err := ct.Diff(ctx, io.Discard, io.Discard, target, nil); err != nil {
@@ -2539,6 +2540,65 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		remotes := runTestGit(t, ctx, hm, "remote")
 		if remotes != "origin" {
 			t.Fatalf("remotes after cleanup = %q", remotes)
+		}
+	})
+	t.Run("diff_uses_immediate_superproject_pin", func(t *testing.T) {
+		ctx := t.Context()
+		ct, source, _ := setupPullTest(t)
+		t.Setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
+		host, dst := canonicalTempDir(t), canonicalTempDir(t)
+		const modulePath = "outer/lib/dep"
+		for _, root := range []string{host, dst} {
+			runTestGit(t, ctx, root, "init", "-q", "--initial-branch=main")
+			runTestGit(t, ctx, root, "submodule", "add", "-q", source, "outer")
+			parent := filepath.Join(root, "outer")
+			runTestGit(t, ctx, parent, "submodule", "add", "-q", "--name", "different-name", source, "lib/dep")
+			runTestGit(t, ctx, parent, "commit", "-qm", "pin nested submodule")
+			runTestGit(t, ctx, root, "add", "outer")
+			runTestGit(t, ctx, root, "commit", "-qm", "pin outer submodule")
+		}
+		runTestGit(t, ctx, host, "remote", "add", ct.Name, "user@"+ct.Name+":"+filepath.ToSlash(dst))
+		ct.Repos = []Repo{{GitRoot: host, ContainerPath: filepath.ToSlash(dst), Branches: []string{"main"}}}
+		hm, cm := filepath.Join(host, modulePath), filepath.Join(dst, modulePath)
+		parent := filepath.Join(host, "outer")
+		target := RepoTarget{Submodule: modulePath}
+		parentCommit := runTestGit(t, ctx, parent, "rev-parse", "HEAD")
+		runTestGit(t, ctx, parent, "reset", "--soft", "HEAD^")
+		if err := ct.Diff(ctx, io.Discard, io.Discard, target, nil); err == nil || !strings.Contains(err.Error(), `HEAD does not pin submodule "lib/dep"`) {
+			t.Fatalf("diff with only a staged submodule pin = %v", err)
+		}
+		runTestGit(t, ctx, parent, "reset", "--soft", parentCommit)
+		runTestGit(t, ctx, hm, "switch", "-q", "--detach")
+		runTestGit(t, ctx, cm, "switch", "-q", "--detach")
+		writeTestFile(t, filepath.Join(cm, "committed.txt"), "committed container work\n")
+		runTestGit(t, ctx, cm, "add", "committed.txt")
+		runTestGit(t, ctx, cm, "commit", "-qm", "container work")
+		writeTestFile(t, filepath.Join(cm, "untracked.txt"), "untracked container work\n")
+
+		writeTestFile(t, filepath.Join(hm, "host-only.txt"), "host work\n")
+		runTestGit(t, ctx, hm, "add", "host-only.txt")
+		runTestGit(t, ctx, hm, "commit", "-qm", "new host pin")
+		runTestGit(t, ctx, parent, "add", "lib/dep")
+
+		checkDiff := func(want string) {
+			var stdout bytes.Buffer
+			if err := ct.Diff(ctx, &stdout, io.Discard, target, &DiffOpts{Args: []string{"--name-status"}}); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.TrimSpace(stdout.String()); got != want {
+				t.Fatalf("submodule diff = %q, want %q", got, want)
+			}
+		}
+		checkDiff("A\tcommitted.txt\nA\tuntracked.txt")
+		runTestGit(t, ctx, hm, "switch", "-q", "-c", "no-upstream")
+		runTestGit(t, ctx, parent, "commit", "-qm", "update nested pin")
+		checkDiff("A\tcommitted.txt\nD\thost-only.txt\nA\tuntracked.txt")
+
+		if got := runTestGit(t, ctx, cm, "branch", "--show-current"); got != "" {
+			t.Fatalf("diff attached container HEAD to %q", got)
+		}
+		if got := runTestGit(t, ctx, hm, "remote"); got != "origin" {
+			t.Fatalf("host submodule remotes after diff = %q, want origin", got)
 		}
 	})
 	t.Run("pinned_submodule_preserves_branch_history", func(t *testing.T) {
@@ -2592,6 +2652,14 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			}
 		}
 		runTestGit(t, ctx, cm, "switch", "-q", "main")
+		diff.Reset()
+		if err := ct.Diff(ctx, &diff, io.Discard, target, &DiffOpts{Args: []string{"--name-only"}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(diff.String()); got != "published.txt" {
+			t.Fatalf("pinned diff while container is on main = %q, want published.txt", got)
+		}
+		target.Branch = "main"
 		diff.Reset()
 		if err := ct.Diff(ctx, &diff, io.Discard, target, &DiffOpts{Args: []string{"--name-only"}}); err != nil {
 			t.Fatal(err)

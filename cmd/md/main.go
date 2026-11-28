@@ -1501,7 +1501,7 @@ func (a *app) cmdDiff(ctx context.Context, args []string) error {
 	verbose := addVerboseFlag(fs)
 	cf := addContainerFlags(fs, false)
 	all := fs.Bool("all", false, "Operate on all repos, not just the current one")
-	full := fs.Bool("full", false, "Diff the whole branch from its upstream merge base, not only the changes since the last md push or md pull")
+	full := fs.Bool("full", false, "Diff the whole branch from its upstream merge base")
 	// Separate md-own flags from git passthrough args.
 	// Flags defined on fs go to mdArgs; everything else (e.g. --stat,
 	// --name-only) is forwarded to git diff. "--" explicitly ends md flag

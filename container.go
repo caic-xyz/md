@@ -146,6 +146,9 @@ fi`
 	// later offline checkouts, even after the container switches branches.
 	// Setup updates it; it intentionally survives submodule checkout.
 	containerSubmoduleHeadRef = "refs/md/submodule-head"
+	// Missing host superproject pins are copied into the container under one
+	// ref per commit, retained for the lifetime of the container.
+	containerSubmoduleDiffRefPrefix = "refs/md/diff-base/"
 )
 
 func gitBaseRefCommand() string {
@@ -1402,13 +1405,12 @@ type FetchedGitlink struct {
 	CommitHash string
 }
 
-// DiffOpts configures [Container.Diff]. Its zero value reports container work
-// not yet integrated into the host branch.
+// DiffOpts configures [Container.Diff]. Its zero value compares the container
+// checkout against the recorded integration point or the host superproject pin.
 type DiffOpts struct {
 	// Args are extra arguments forwarded to git diff, for example "--stat".
 	Args []string
-	// Full reports the whole branch, from the merge base with its upstream,
-	// instead of only the work not yet integrated into the host branch.
+	// Full reports the whole branch, from the merge base with its upstream.
 	Full bool
 }
 
@@ -2006,7 +2008,9 @@ type RepoTarget struct {
 	// Leave it empty to target the configured repository.
 	Submodule string
 	// Branch selects a local submodule branch with an upstream. Leave it empty
-	// to use the host submodule's current branch. Only submodule targets accept it.
+	// to use the host submodule's current branch for Push, Pull, and full diffs.
+	// A default diff with no Branch compares against the host superproject pin.
+	// Only submodule targets accept Branch.
 	Branch string
 }
 
@@ -2206,12 +2210,12 @@ func (c *Container) Pull(ctx context.Context, stdout, stderr io.Writer, target R
 	return errors.Join(syncErr, c.checkoutPulledSubmodules(ctx, stdout, stderr, r.GitRoot, oldHead, result.Submodules))
 }
 
-// Diff writes the target checkout's changes, including untracked files,
-// after verifying that its mapped or selected branch upstreams match the host.
+// Diff writes the container checkout's changes, including untracked files.
 //
-// By default it reports the changes not yet integrated into the host branch,
-// using the point established by container creation or the last successful
-// Push, Pull or Fork. Set DiffOpts.Full to report the whole branch instead.
+// A submodule target with no branch override uses the pin in its immediate
+// host superproject's HEAD. Other targets verify that the mapped or selected
+// branch upstreams match the host and compare against the recorded integration
+// point. Set DiffOpts.Full to compare against the upstream merge base instead.
 //
 // opts may be nil, which selects the default of the zero DiffOpts.
 //
@@ -2220,44 +2224,18 @@ func (c *Container) Diff(ctx context.Context, stdout, stderr io.Writer, target R
 	if opts == nil {
 		opts = &DiffOpts{}
 	}
-	repo, err := c.resolveRepoTarget(ctx, target)
+	req, err := c.prepareDiff(ctx, target, opts.Full)
 	if err != nil {
 		return err
 	}
-	if err := c.prepareRepoTarget(ctx, repo); err != nil {
-		return err
-	}
-	if repo.DefaultRemote == "" || repo.DefaultBranch == "" {
-		repo.Remotes = slices.Clone(repo.Remotes)
-		if err := repo.ResolveDefaults(ctx, c.Logger); err != nil {
-			return fmt.Errorf("resolving repository defaults for %q: %w", repo.GitRoot, err)
-		}
-	}
-	if err := c.validateContainerBranchUpstreams(ctx, repo); err != nil {
-		return err
-	}
-	if err := c.syncRepoRefs(ctx, repo); err != nil {
-		return err
-	}
-	if err := c.syncSubmoduleRefs(ctx, repo); err != nil {
-		return err
-	}
+	req.extraArgs = opts.Args
+	req.quiet = slices.Contains(opts.Args, "--quiet")
+	req.exitOnDiff = req.quiet || slices.Contains(opts.Args, "--exit-code")
 	sshOpts := []string{"-q"}
 	isTTY := false
 	if f, ok := stdout.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
 		sshOpts = append(sshOpts, "-t")
 		isTTY = true
-	}
-	req := &diffRequest{
-		repo:          repo.ContainerPath,
-		submodule:     repo.submodule,
-		primaryBranch: repo.Branches[0],
-		defaultRemote: repo.DefaultRemote,
-		defaultBranch: repo.DefaultBranch,
-		exitOnDiff:    slices.Contains(opts.Args, "--exit-code") || slices.Contains(opts.Args, "--quiet"),
-		extraArgs:     opts.Args,
-		full:          opts.Full,
-		quiet:         slices.Contains(opts.Args, "--quiet"),
 	}
 	sshArgs := c.SSHCommand(sshOpts, gitDiffCommand(req))
 	c.Logger.Log(ctx, slog.LevelDebug, "ssh", "cmd", sshArgs)
@@ -2299,6 +2277,7 @@ func (c *Container) Diff(ctx context.Context, stdout, stderr io.Writer, target R
 type diffRequest struct {
 	submodule     bool
 	repo          string
+	baseCommit    string
 	primaryBranch string
 	defaultRemote string
 	defaultBranch string
@@ -2321,9 +2300,14 @@ func gitDiffCommand(req *diffRequest) string {
 	if req.exitOnDiff {
 		exitOnDiffFlag = "1"
 	}
-	baseRefCommand := gitIntegrationBaseRefCommand(req.primaryBranch, req.defaultRemote, req.defaultBranch, req.quiet, req.submodule)
-	if req.full {
+	var baseRefCommand string
+	switch {
+	case req.baseCommit != "":
+		baseRefCommand = "diff_base_ref=" + shellQuote(req.baseCommit)
+	case req.full:
 		baseRefCommand = gitDiffBaseRefCommand(req.primaryBranch, req.defaultRemote, req.defaultBranch, req.submodule)
+	default:
+		baseRefCommand = gitIntegrationBaseRefCommand(req.primaryBranch, req.defaultRemote, req.defaultBranch, req.quiet, req.submodule)
 	}
 	commands := []string{
 		"cd " + shellQuote(req.repo) + " || exit 2",
@@ -2949,58 +2933,67 @@ func (c *Container) SyncDefaultBranch(ctx context.Context, repoIdx int) error {
 	return c.syncSubmoduleRefs(ctx, r)
 }
 
-func (c *Container) resolveRepoTarget(ctx context.Context, target RepoTarget) (*Repo, error) {
-	if len(c.Repos) == 0 {
-		return nil, errors.New("container has no repos")
-	}
-	if target.RepoIndex < 0 || target.RepoIndex >= len(c.Repos) {
-		return nil, fmt.Errorf("repo index %d out of range [0, %d)", target.RepoIndex, len(c.Repos))
-	}
-	mapping := &c.Repos[target.RepoIndex]
-	// Every target operation runs host Git commands that recurse into
-	// submodule worktrees.
-	if err := c.repairSubmoduleStores(ctx, mapping.GitRoot); err != nil {
-		return nil, err
-	}
-	if target.Submodule == "" {
-		if target.Branch != "" {
-			return nil, errors.New("a branch override requires a submodule target")
+func (c *Container) prepareDiff(ctx context.Context, target RepoTarget, full bool) (*diffRequest, error) {
+	if !full && target.Submodule != "" && target.Branch == "" {
+		repo, parent, err := c.resolveRepoCheckout(ctx, target)
+		if err != nil {
+			return nil, err
 		}
-		repo := *mapping
-		return &repo, nil
+		if err := c.checkContainerState(ctx, containerMustBeRunning); err != nil {
+			return nil, err
+		}
+		pin, err := c.prepareSubmoduleDiffBase(ctx, repo, parent)
+		if err != nil {
+			return nil, err
+		}
+		return &diffRequest{repo: repo.ContainerPath, baseCommit: pin}, nil
 	}
-	if !localModulePath(target.Submodule) || filepath.ToSlash(target.Submodule) != target.Submodule {
-		return nil, fmt.Errorf("invalid submodule path %q", target.Submodule)
-	}
-	root := filepath.Join(mapping.GitRoot, filepath.FromSlash(target.Submodule))
-	g, err := git.RootDir(ctx, root, c.Logger)
+	repo, err := c.resolveRepoTarget(ctx, target)
 	if err != nil {
 		return nil, err
 	}
-	if g.Root != filepath.ToSlash(root) {
-		return nil, fmt.Errorf("%q is not an initialized submodule worktree", root)
-	}
-	parents, err := g.Superprojects(ctx)
-	if err != nil {
+	if err := c.prepareRepoTarget(ctx, repo); err != nil {
 		return nil, err
 	}
-	if !slices.Contains(parents, filepath.ToSlash(filepath.Clean(mapping.GitRoot))) {
-		return nil, fmt.Errorf("%q is not a submodule of %q", root, mapping.GitRoot)
+	if repo.DefaultRemote == "" || repo.DefaultBranch == "" {
+		repo.Remotes = slices.Clone(repo.Remotes)
+		if err := repo.ResolveDefaults(ctx, c.Logger); err != nil {
+			return nil, fmt.Errorf("resolving repository defaults for %q: %w", repo.GitRoot, err)
+		}
+	}
+	if err := c.validateContainerBranchUpstreams(ctx, repo); err != nil {
+		return nil, err
+	}
+	if err := c.syncRepoRefs(ctx, repo); err != nil {
+		return nil, err
+	}
+	if err := c.syncSubmoduleRefs(ctx, repo); err != nil {
+		return nil, err
+	}
+	return &diffRequest{
+		repo:          repo.ContainerPath,
+		submodule:     repo.submodule,
+		primaryBranch: repo.Branches[0],
+		defaultRemote: repo.DefaultRemote,
+		defaultBranch: repo.DefaultBranch,
+		full:          full,
+	}, nil
+}
+
+func (c *Container) resolveRepoTarget(ctx context.Context, target RepoTarget) (*Repo, error) {
+	r, _, err := c.resolveRepoCheckout(ctx, target)
+	if err != nil || !r.submodule {
+		return r, err
 	}
 	branch := target.Branch
 	if branch == "" {
+		g := &git.Checkout{Root: r.GitRoot, Logger: c.Logger}
 		branch, err = g.CurrentBranch(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("submodule %q: %w; use -branch to select a local branch with an upstream", root, err)
+			return nil, fmt.Errorf("submodule %q: %w; use -branch to select a local branch with an upstream", r.GitRoot, err)
 		}
 	}
-	r := &Repo{
-		GitRoot:       g.Root,
-		ContainerPath: path.Join(mapping.ContainerPath, target.Submodule),
-		Branches:      []string{branch},
-		TagRegexp:     mapping.TagRegexp,
-		submodule:     true,
-	}
+	r.Branches = []string{branch}
 	if err := r.resolveRemotes(ctx, c.Logger, c.Name); err != nil {
 		return nil, err
 	}
@@ -3008,6 +3001,108 @@ func (c *Container) resolveRepoTarget(ctx context.Context, target RepoTarget) (*
 		return nil, err
 	}
 	return r, nil
+}
+
+// resolveRepoCheckout locates the target and, for a submodule, returns its
+// immediate superproject. Branch resolution belongs to the sync operation.
+func (c *Container) resolveRepoCheckout(ctx context.Context, target RepoTarget) (*Repo, string, error) {
+	if len(c.Repos) == 0 {
+		return nil, "", errors.New("container has no repos")
+	}
+	if target.RepoIndex < 0 || target.RepoIndex >= len(c.Repos) {
+		return nil, "", fmt.Errorf("repo index %d out of range [0, %d)", target.RepoIndex, len(c.Repos))
+	}
+	mapping := &c.Repos[target.RepoIndex]
+	// Every target operation runs host Git commands that recurse into
+	// submodule worktrees.
+	if err := c.repairSubmoduleStores(ctx, mapping.GitRoot); err != nil {
+		return nil, "", err
+	}
+	if target.Submodule == "" {
+		if target.Branch != "" {
+			return nil, "", errors.New("a branch override requires a submodule target")
+		}
+		repo := *mapping
+		return &repo, "", nil
+	}
+	if !localModulePath(target.Submodule) || filepath.ToSlash(target.Submodule) != target.Submodule {
+		return nil, "", fmt.Errorf("invalid submodule path %q", target.Submodule)
+	}
+	root := filepath.Join(mapping.GitRoot, filepath.FromSlash(target.Submodule))
+	g, err := git.RootDir(ctx, root, c.Logger)
+	if err != nil {
+		return nil, "", err
+	}
+	if g.Root != filepath.ToSlash(root) {
+		return nil, "", fmt.Errorf("%q is not an initialized submodule worktree", root)
+	}
+	parents, err := g.Superprojects(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	if !slices.Contains(parents, filepath.ToSlash(filepath.Clean(mapping.GitRoot))) {
+		return nil, "", fmt.Errorf("%q is not a submodule of %q", root, mapping.GitRoot)
+	}
+	return &Repo{
+		GitRoot:       g.Root,
+		ContainerPath: path.Join(mapping.ContainerPath, target.Submodule),
+		TagRegexp:     mapping.TagRegexp,
+		submodule:     true,
+	}, parents[0], nil
+}
+
+func (c *Container) prepareSubmoduleDiffBase(ctx context.Context, r *Repo, parent string) (string, error) {
+	rel, err := filepath.Rel(parent, r.GitRoot)
+	if err != nil {
+		return "", err
+	}
+	rel = filepath.ToSlash(rel)
+	g := &git.Checkout{Root: parent, Logger: c.Logger}
+	gitDir, err := g.RunGit(ctx, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", err
+	}
+	tree, err := c.objectStore(gitDir).ReadGitlinkTree(ctx, "HEAD", rel)
+	if err != nil {
+		return "", fmt.Errorf("reading submodule pin in superproject %q HEAD: %w", parent, err)
+	}
+	i := slices.IndexFunc(tree.Gitlinks, func(link git.Gitlink) bool { return link.Path == rel })
+	if i < 0 {
+		return "", fmt.Errorf("superproject %q HEAD does not pin submodule %q", parent, rel)
+	}
+	pin := tree.Gitlinks[i].Commit
+	hasPin, err := c.containerSubmoduleHasCommit(ctx, r.ContainerPath, pin)
+	if err != nil {
+		return "", err
+	}
+	if !hasPin {
+		remote := "user@" + c.Name + ":" + r.ContainerPath
+		var stderr bytes.Buffer
+		// Use a ref per pin so overlapping diffs can each use their own base.
+		refs := []string{pin + ":" + containerSubmoduleDiffRefPrefix + pin}
+		if err := c.pushRefspecs(ctx, r.GitRoot, nil, remote, refs, false, io.Discard, &stderr); err != nil {
+			return "", commandErrorWithStderr(fmt.Sprintf("transferring superproject pin %s to %q", pin, r.ContainerPath), err, stderr.String())
+		}
+	}
+	return pin, nil
+}
+
+func (c *Container) containerSubmoduleHasCommit(ctx context.Context, modulePath, ref string) (bool, error) {
+	// A missing child must never fall back to the superproject's object store.
+	dst := shellQuote(modulePath)
+	cmd := "test -e " + shellQuote(modulePath+"/.git") +
+		" && root=$(git -C " + dst + " rev-parse --show-toplevel) && printf '%s\\n' \"$root\"" +
+		" && { if [ \"$root\" = " + dst + " ] && git -C " + dst + " cat-file -e " + shellQuote(ref+"^{commit}") +
+		" 2>/dev/null; then echo present; else echo missing; fi; }"
+	out, err := c.runCmd(ctx, "", c.SSHCommand(nil, cmd))
+	if err != nil {
+		return false, fmt.Errorf("submodule %q is not initialized in container: %w", modulePath, err)
+	}
+	root, status, _ := strings.CutLast(out, "\n")
+	if root != modulePath {
+		return false, fmt.Errorf("container submodule root is %q, expected %q", root, modulePath)
+	}
+	return status == "present", nil
 }
 
 func (c *Container) prepareRepoTarget(ctx context.Context, r *Repo) error {
@@ -3020,17 +3115,12 @@ func (c *Container) prepareRepoTarget(ctx context.Context, r *Repo) error {
 	if err := r.validateMappedBranchUpstreams(ctx, c.Logger); err != nil {
 		return err
 	}
-	// A missing child must never fall back to the superproject's object store.
-	modulePath := shellQuote(r.ContainerPath)
-	base := containerSyncRefPrefix + "HEAD"
-	cmd := "test -e " + shellQuote(r.ContainerPath+"/.git") + " && git -C " + modulePath + " rev-parse --show-toplevel" +
-		" && { git -C " + modulePath + " rev-parse --verify -q " + shellQuote(base+"^{commit}") + " >/dev/null || { echo 'submodule integration point is missing; recreate the container with the current md version' >&2; exit 1; }; }"
-	out, err := c.runCmd(ctx, "", c.SSHCommand(nil, cmd))
+	hasBase, err := c.containerSubmoduleHasCommit(ctx, r.ContainerPath, containerSyncRefPrefix+"HEAD")
 	if err != nil {
-		return fmt.Errorf("submodule %q is not initialized in container: %w", r.ContainerPath, err)
+		return err
 	}
-	if out != r.ContainerPath {
-		return fmt.Errorf("container submodule root is %q, expected %q", out, r.ContainerPath)
+	if !hasBase {
+		return fmt.Errorf("submodule integration point is missing in %q; recreate the container with the current md version", r.ContainerPath)
 	}
 	g := &git.Checkout{Root: r.GitRoot, Logger: c.Logger}
 	wantURL := "user@" + c.Name + ":" + r.ContainerPath
