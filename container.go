@@ -6007,6 +6007,8 @@ const unmappedReposFields = 10
 // file, is a repository. Symbolic links are not followed. Git takes no optional lock, so the scan does not
 // make a concurrent Git command fail on index.lock.
 //
+// Keep the script compatible with Bash 3.2 because the test uses the host Bash on macOS.
+//
 // Each repository produces unmappedReposFields NUL-terminated fields, in the
 // order of the UnmappedRepo fields. A repository that Git cannot inspect has
 // an error message and empty or zero fields.
@@ -6017,10 +6019,6 @@ shopt -s nullglob dotglob
 export GIT_OPTIONAL_LOCKS=0
 root=$1
 shift
-declare -A skip
-for dir in "$@"; do
-	skip[$dir]=1
-done
 emit() { printf '%s\0' "$@"; }
 # fail reports the repository "$dir" of the calling inspect as uninspectable.
 fail() { emit "$dir" "$1" '' '' '' 0 0 0 0 0; }
@@ -6080,7 +6078,12 @@ inspect() {
 }
 for sub in "$root"/*/; do
 	sub=${sub%/}
-	if [ ! -L "$sub" ] && [ -e "$sub/.git" ] && [ -z "${skip[$sub]:-}" ]; then
+	for mapped in "$@"; do
+		if [ "$sub" = "$mapped" ]; then
+			continue 2
+		fi
+	done
+	if [ ! -L "$sub" ] && [ -e "$sub/.git" ]; then
 		inspect "$sub"
 	fi
 done
