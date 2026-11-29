@@ -2853,7 +2853,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("SyncDefaultBranch error = %v, want source repository/container context", err)
 		}
 	})
-	t.Run("FetchRecursive", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("FetchRecursive", func(t *testing.T) {
+		t.Setenv("CDPATH", ".")
 		ctx := t.Context()
 		c, host, root := setupMultiBranchPullTest(t)
 		initRepo := func() string {
@@ -2984,6 +2985,7 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		t.Run("remote_fallback", func(t *testing.T) {
 			ctx := t.Context()
 			fakeSSH(t)
+			t.Setenv("CDPATH", ".")
 			t.Setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
 			ct := &Container{Client: testClient(t), Logger: testLogger(t), Name: "md-test"}
 			host, child, dst := canonicalTempDir(t), canonicalTempDir(t), canonicalTempDir(t)

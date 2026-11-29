@@ -3207,7 +3207,7 @@ walk_modules() (
 		url=
 		IFS= read -r -d '' url < <(git config --no-includes --null --file .gitmodules --get "$name.url") || :
 		printf '%s\000%s\000%s\000%s\000%s\000%s\000%s\000' "$parent" "$module" "$gitdir" "$branch" "$head" "$name" "$url"
-		(cd -- "$module" && walk_modules "${parent:+$parent/}$module") || exit
+		(cd -- "./$module" && walk_modules "${parent:+$parent/}$module") || exit
 	done
 )
 walk_modules ''`)
@@ -5072,7 +5072,7 @@ func (c *Container) pushSubmodules(ctx context.Context, stdout, stderr io.Writer
         printf '%s\0%s\0' "$PWD/$val" "$url" || return $?
       fi
       git -C "$val" update-ref ` + shellQuote(containerSyncRefPrefix+"HEAD") + ` HEAD || return $?
-      (cd "$val" && __md_sm_fix "$url") || return $?
+      (cd -- "./$val" && __md_sm_fix "$url") || return $?
     fi
     true
   done
