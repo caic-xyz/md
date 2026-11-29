@@ -12,8 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 )
 
 // newDocker returns a Docker runtime wrapper.
@@ -58,6 +61,54 @@ func (d *docker) RemoveContainer(ctx context.Context, name string) error {
 func (d *docker) UntagImage(ctx context.Context, image string) error {
 	_, err := d.Run(ctx, "", "rmi", "-f", "--no-prune", image)
 	return err
+}
+
+// Stats returns a resource sample and the writable-layer size when available.
+func (d *docker) Stats(ctx context.Context, name string) (*Stats, error) {
+	s, err := d.resourceStats(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	s.DiskUsed, _ = d.DiskUsage(ctx, name)
+	return s, nil
+}
+
+// StatsBatch returns resource samples with writable-layer sizes when available.
+func (d *docker) StatsBatch(ctx context.Context, names []string) (map[string]*Stats, error) {
+	if len(names) == 0 {
+		return map[string]*Stats{}, nil
+	}
+	var sizes map[string]int64
+	var diskErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		sizes, diskErr = d.DiskUsageBatch(ctx, names)
+	})
+	stats, statsErr := d.resourceStatsBatch(ctx, names)
+	wg.Wait()
+	mergeStats(stats, sizes)
+	return stats, errors.Join(statsErr, diskErr)
+}
+
+// DiskUsage returns the writable-layer size in bytes, or -1 when unavailable.
+func (d *docker) DiskUsage(ctx context.Context, name string) (int64, error) {
+	return diskUsage(ctx, d, name)
+}
+
+// DiskUsageBatch measures writable overlay layers accessible from the Linux host.
+func (d *docker) DiskUsageBatch(ctx context.Context, names []string) (map[string]int64, error) {
+	if runtime.GOOS != "linux" || len(names) == 0 {
+		return map[string]int64{}, nil
+	}
+	endpoint, err := d.Run(ctx, "", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	if err != nil {
+		return nil, fmt.Errorf("docker context: %w", err)
+	}
+	if !strings.HasPrefix(endpoint, "unix:///") {
+		return map[string]int64{}, nil
+	}
+	layers, err := d.inspectLayers(ctx, layerInspectArgs("Id", names))
+	return collectLayers(ctx, layers, names, localFind, err)
 }
 
 type dockerInfoJSON struct {

@@ -1335,7 +1335,11 @@ func (r *imageDecisionRuntime) DiskUsage(context.Context, string) (int64, error)
 	return 0, errors.New("not implemented")
 }
 
-func (r *imageDecisionRuntime) StatsAll(context.Context, []string) (map[string]*containers.Stats, error) {
+func (r *imageDecisionRuntime) DiskUsageBatch(context.Context, []string) (map[string]int64, error) {
+	return map[string]int64{}, nil
+}
+
+func (r *imageDecisionRuntime) StatsBatch(context.Context, []string) (map[string]*containers.Stats, error) {
 	return nil, errors.New("not implemented")
 }
 

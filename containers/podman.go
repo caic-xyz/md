@@ -12,8 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
+	"sync"
 )
 
 // newPodman returns a Podman runtime wrapper.
@@ -58,6 +62,72 @@ func (p *podman) RemoveContainer(ctx context.Context, name string) error {
 func (p *podman) UntagImage(ctx context.Context, image string) error {
 	_, err := p.Run(ctx, "", "image", "untag", image)
 	return err
+}
+
+// Stats returns a resource sample and the writable-layer size when available.
+func (p *podman) Stats(ctx context.Context, name string) (*Stats, error) {
+	s, err := p.resourceStats(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	s.DiskUsed, _ = p.DiskUsage(ctx, name)
+	return s, nil
+}
+
+// StatsBatch returns resource samples with writable-layer sizes when available.
+func (p *podman) StatsBatch(ctx context.Context, names []string) (map[string]*Stats, error) {
+	if len(names) == 0 {
+		return map[string]*Stats{}, nil
+	}
+	var sizes map[string]int64
+	var diskErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		sizes, diskErr = p.DiskUsageBatch(ctx, names)
+	})
+	stats, statsErr := p.resourceStatsBatch(ctx, names)
+	wg.Wait()
+	mergeStats(stats, sizes)
+	return stats, errors.Join(statsErr, diskErr)
+}
+
+// DiskUsage returns the writable-layer size in bytes, or -1 when unavailable.
+func (p *podman) DiskUsage(ctx context.Context, name string) (int64, error) {
+	return diskUsage(ctx, p, name)
+}
+
+// DiskUsageBatch measures writable overlay layers belonging to the local Podman store.
+func (p *podman) DiskUsageBatch(ctx context.Context, names []string) (map[string]int64, error) {
+	if runtime.GOOS != "linux" || len(names) == 0 {
+		return map[string]int64{}, nil
+	}
+	layers, err := p.inspectLayers(ctx, layerInspectArgs("ID", names))
+	if len(layers) == 0 {
+		return map[string]int64{}, err
+	}
+
+	// The selected API can be remote, including through a Unix socket.
+	// Measure only IDs found in the local store used by unshare.
+	ids := make([]string, 0, len(layers))
+	for _, layer := range layers {
+		ids = append(ids, layer.ID)
+	}
+	local, _ := p.inspectLayers(ctx, append([]string{"--remote=false"}, layerInspectArgs("ID", ids)...))
+	paths := make(map[string]string, len(local))
+	for _, layer := range local {
+		paths[layer.ID] = layer.UpperDir
+	}
+	for i := range layers {
+		layers[i].UpperDir = paths[layers[i].ID]
+	}
+
+	find := localFind
+	if os.Geteuid() != 0 {
+		find = func(ctx context.Context, args ...string) *exec.Cmd {
+			return p.command(ctx, append([]string{"--remote=false", "unshare", "find"}, args...)...)
+		}
+	}
+	return collectLayers(ctx, layers, names, find, err)
 }
 
 type podmanInfoJSON struct {

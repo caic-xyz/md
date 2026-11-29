@@ -1176,7 +1176,7 @@ func (a *app) cmdList(ctx context.Context, args []string) error {
 			names[i] = ct.Name
 		}
 		var statsErr error
-		allStats, statsErr = c.Runtime.StatsAll(ctx, names)
+		allStats, statsErr = c.Runtime.StatsBatch(ctx, names)
 		if statsErr != nil {
 			a.logger.WarnContext(ctx, "fetching container stats", "err", statsErr)
 		}

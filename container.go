@@ -2854,8 +2854,7 @@ func forkSnapshotConfigChanges(labelCSV string) []string {
 	return changes
 }
 
-// DiskUsage returns the writable container layer size in bytes via
-// docker inspect --size. Works for both running and stopped containers.
+// DiskUsage returns the writable container layer size in bytes, or -1 when unavailable.
 func (c *Container) DiskUsage(ctx context.Context) (int64, error) {
 	sz, err := c.Runtime.DiskUsage(ctx, c.Name)
 	if err != nil {

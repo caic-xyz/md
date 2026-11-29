@@ -367,9 +367,11 @@ type Runtime interface {
 	Stats(ctx context.Context, name string) (*Stats, error)
 	// DiskUsage returns the writable container layer size in bytes.
 	DiskUsage(ctx context.Context, name string) (int64, error)
-	// StatsAll returns available resource samples with disk usage, alongside
+	// DiskUsageBatch returns available writable-layer sizes for the requested containers.
+	DiskUsageBatch(ctx context.Context, names []string) (map[string]int64, error)
+	// StatsBatch returns available resource samples with disk usage, alongside
 	// collection errors. Containers without resource samples are omitted.
-	StatsAll(ctx context.Context, names []string) (map[string]*Stats, error)
+	StatsBatch(ctx context.Context, names []string) (map[string]*Stats, error)
 	// WatchStats streams resource usage for the named running containers.
 	WatchStats(ctx context.Context, names []string) (iter.Seq2[StatsSample, error], error)
 	// WatchDieEvents streams container die events for containers carrying labelKey.

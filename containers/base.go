@@ -21,7 +21,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 )
 
 type base struct {
@@ -213,37 +212,6 @@ func (b *base) BaseImageIsLocal(ctx context.Context, image string) bool {
 	return err == nil
 }
 
-// Stats returns current resource usage for name.
-func (b *base) Stats(ctx context.Context, name string) (*Stats, error) {
-	out, err := b.Run(ctx, "", "stats", "--no-stream", "--no-trunc", "--format", "{{json .}}", name)
-	if err != nil {
-		return nil, err
-	}
-	out, err = normalizeStatsLine(out)
-	if err != nil {
-		return nil, err
-	}
-	s, _, err := b.statsParser(out)
-	if err != nil {
-		return nil, err
-	}
-	s.DiskUsed, _ = b.DiskUsage(ctx, name)
-	return s, nil
-}
-
-// DiskUsage returns the writable container layer size in bytes.
-func (b *base) DiskUsage(ctx context.Context, name string) (int64, error) {
-	out, err := b.Run(ctx, "", "inspect", "--size", "--format", "{{json .SizeRw}}", name)
-	if err != nil {
-		return -1, err
-	}
-	var sz int64
-	if err := json.Unmarshal([]byte(out), &sz); err != nil {
-		return -1, fmt.Errorf("parsing SizeRw: %w", err)
-	}
-	return sz, nil
-}
-
 // WatchStats streams resource usage for the named running containers, skipping
 // unavailable samples until collection resumes.
 func (b *base) WatchStats(ctx context.Context, names []string) (iter.Seq2[StatsSample, error], error) {
@@ -307,78 +275,6 @@ func (b *base) WatchStats(ctx context.Context, names []string) (iter.Seq2[StatsS
 			_ = yield(StatsSample{}, fmt.Errorf("%s stats: %w", b.name, waitErr))
 		}
 	}, nil
-}
-
-// StatsAll fetches resource usage in batch, returning valid samples alongside
-// collection errors. Disk sizes are attached only to available resource samples.
-func (b *base) StatsAll(ctx context.Context, names []string) (map[string]*Stats, error) {
-	result := make(map[string]*Stats, len(names))
-	if len(names) == 0 {
-		return result, nil
-	}
-	diskUsage := make(map[string]int64, len(names))
-	var statsErr, inspectErr error
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		args := make([]string, 0, 5+len(names))
-		args = append(args, "stats", "--no-stream", "--no-trunc", "--format", "{{json .}}")
-		args = append(args, names...)
-		out, err := b.Run(ctx, "", args...)
-		statsErr = err
-		for line := range strings.SplitSeq(out, "\n") {
-			line, err := normalizeStatsLine(line)
-			if err != nil {
-				statsErr = errors.Join(statsErr, err)
-				continue
-			}
-			if line == "" {
-				continue
-			}
-			s, name, err := b.statsParser(line)
-			if err != nil {
-				statsErr = errors.Join(statsErr, err)
-				continue
-			}
-			result[name] = s
-		}
-	})
-	wg.Go(func() {
-		args := make([]string, 0, 4+len(names))
-		args = append(args, "inspect", "--size", "--format", "{{.Name}}\t{{json .SizeRw}}")
-		args = append(args, names...)
-		out, err := b.Run(ctx, "", args...)
-		inspectErr = err
-		for line := range strings.SplitSeq(out, "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
-			name, size, ok := strings.Cut(line, "\t")
-			if !ok {
-				inspectErr = errors.Join(inspectErr, fmt.Errorf("invalid size record %q", line))
-				continue
-			}
-			var sz int64
-			if err := json.Unmarshal([]byte(size), &sz); err != nil {
-				inspectErr = errors.Join(inspectErr, fmt.Errorf("%s: %w", name, err))
-				continue
-			}
-			diskUsage[strings.TrimPrefix(name, "/")] = sz
-		}
-	})
-	wg.Wait()
-	for name, s := range result {
-		if sz, ok := diskUsage[name]; ok {
-			s.DiskUsed = sz
-		}
-	}
-	if statsErr != nil {
-		statsErr = fmt.Errorf("%s stats: %w", b.name, statsErr)
-	}
-	if inspectErr != nil {
-		inspectErr = fmt.Errorf("%s inspect --size: %w", b.name, inspectErr)
-	}
-	return result, errors.Join(statsErr, inspectErr)
 }
 
 // WatchDieEvents streams container die events for containers carrying labelKey.
@@ -483,4 +379,80 @@ func matchingOSArch(platform, fallbackOS string) (osName, architecture string, o
 		return "", "", false
 	}
 	return osName, architecture, true
+}
+
+func (b *base) inspectLayers(ctx context.Context, args []string) ([]writableLayer, error) {
+	out, err := b.Run(ctx, "", args...)
+	if err != nil {
+		err = fmt.Errorf("%s container inspect: %w", b.name, err)
+	}
+	var layers []writableLayer
+	for line := range strings.Lines(out) {
+		parts := strings.SplitN(strings.TrimSpace(line), "\t", 3)
+		var layer writableLayer
+		var driver layerDriverJSON
+		if len(parts) != 3 || json.Unmarshal([]byte(parts[0]), &layer.ID) != nil ||
+			json.Unmarshal([]byte(parts[1]), &layer.Name) != nil || json.Unmarshal([]byte(parts[2]), &driver) != nil ||
+			layer.ID == "" || layer.Name == "" {
+			err = errors.Join(err, fmt.Errorf("%s container inspect returned invalid layer metadata", b.name))
+			continue
+		}
+		if driver.Name == "overlay" || driver.Name == "overlay2" {
+			layer.UpperDir = driver.Data["UpperDir"]
+		}
+		layers = append(layers, layer)
+	}
+	return layers, err
+}
+
+// resourceStats returns a one-shot resource sample from the engine.
+func (b *base) resourceStats(ctx context.Context, name string) (*Stats, error) {
+	out, err := b.Run(ctx, "", "stats", "--no-stream", "--no-trunc", "--format", "{{json .}}", name)
+	if err != nil {
+		return nil, err
+	}
+	out, err = normalizeStatsLine(out)
+	if err != nil {
+		return nil, err
+	}
+	s, _, err := b.statsParser(out)
+	return s, err
+}
+
+// resourceStatsBatch returns valid resource samples alongside any collection error.
+func (b *base) resourceStatsBatch(ctx context.Context, names []string) (map[string]*Stats, error) {
+	args := make([]string, 0, 5+len(names))
+	args = append(args, "stats", "--no-stream", "--no-trunc", "--format", "{{json .}}")
+	args = append(args, names...)
+	out, statsErr := b.Run(ctx, "", args...)
+	result := make(map[string]*Stats, len(names))
+	for line := range strings.SplitSeq(out, "\n") {
+		line, err := normalizeStatsLine(line)
+		if err != nil {
+			statsErr = errors.Join(statsErr, err)
+			continue
+		}
+		if line == "" {
+			continue
+		}
+		s, name, err := b.statsParser(line)
+		if err != nil {
+			statsErr = errors.Join(statsErr, err)
+			continue
+		}
+		result[name] = s
+	}
+	if statsErr != nil {
+		statsErr = fmt.Errorf("%s stats: %w", b.name, statsErr)
+	}
+	return result, statsErr
+}
+
+// mergeStats attaches disk sizes to available resource samples.
+func mergeStats(stats map[string]*Stats, sizes map[string]int64) {
+	for name, s := range stats {
+		if sz, ok := sizes[name]; ok {
+			s.DiskUsed = sz
+		}
+	}
 }
