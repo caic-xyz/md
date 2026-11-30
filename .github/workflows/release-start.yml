@@ -56,7 +56,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          release_sha=$(go tool release prepare "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" --require-ci test.yml)
+          release_sha=$(go tool release prepare "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" --require-ci ci.yml)
           echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
       - name: Build the four CLI archives
         env:
@@ -103,4 +103,4 @@ jobs:
           RELEASE_SHA: ${{ needs.build.outputs.release_sha }}
         run: >-
           go tool release publish-assets "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT"
-          --release-commit "$RELEASE_SHA" --require-ci test.yml --assets "$RUNNER_TEMP/assets"
+          --release-commit "$RELEASE_SHA" --require-ci ci.yml --assets "$RUNNER_TEMP/assets"

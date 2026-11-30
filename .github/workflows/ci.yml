@@ -4,7 +4,7 @@
 
 # Run shared checks and container smoke tests on push.
 on: [push]
-name: Run tests
+name: CI
 jobs:
   # Share setup for static checks, runtime tests, coverage, and source integrity.
   check:
