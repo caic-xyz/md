@@ -15,9 +15,9 @@ if [ -z "${TAILSCALE_AUTHKEY:-}" ]; then
   echo "[tailscale-up] ERROR: TAILSCALE_AUTHKEY is empty" >&2
   exit 1
 fi
-tailscale up --hostname="$(hostname)" --ssh --authkey="$TAILSCALE_AUTHKEY"
-# Allow non-root users to access tailscale CLI (must be after tailscale up)
-tailscale set --operator="$MD_USER"
+# Let Tailscale derive a valid machine name from the OS hostname. Include the
+# operator on every login so re-login also matches the saved preferences.
+tailscale up --ssh --operator="$MD_USER" --authkey="$TAILSCALE_AUTHKEY"
 # Update MOTD with Tailscale FQDN and VNC URL if display is enabled
 ts_fqdn="$(tailscale status --json | jq -r '.Self.DNSName // empty' || true)"
 ts_fqdn="${ts_fqdn%.}"

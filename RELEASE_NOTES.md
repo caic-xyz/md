@@ -9,6 +9,7 @@
 
 ## Fixes
 
+- Tailscale-enabled containers can start with underscores in their names. Revived containers can log in again after Tailscale removes their ephemeral node. Create a fresh container with the new md version to pick up the updated startup script. Forks retain their source container's script.
 - Downloaded CLI binaries report the published tag in `md version`, without a `+dirty` suffix.
 
 ## Breaking changes
