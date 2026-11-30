@@ -7,6 +7,10 @@
 - Running `md diff` inside a submodule compares it with the commit pinned by its immediate host superproject. This also works with a detached checkout or a branch without an upstream.
 - The Go client measures readable local Linux overlay layers directly. When that scan is unavailable, it captures writable-layer sizes from Docker or Podman, including VM-backed and remote runtimes. `DiskUsage` returns `-1` with an error when neither method succeeds. `DiskUsageBatch` keeps successful measurements alongside errors.
 
+## Fixes
+
+- Downloaded CLI binaries report the published tag in `md version`, without a `+dirty` suffix.
+
 ## Breaking changes
 
 - Go callers of `containers.Runtime.StatsAll` must switch to `StatsBatch`. Custom runtime implementations must also implement `DiskUsageBatch`, which returns available writable-layer sizes for the requested containers.
