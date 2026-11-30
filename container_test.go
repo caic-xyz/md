@@ -563,7 +563,6 @@ func writeTestSSHConfig(t *testing.T, home string) {
 
 func setupPullTest(t *testing.T) (ct *Container, hostDir, containerDir string) {
 	ctx := t.Context()
-	fakeSSH(t)
 	home := t.TempDir()
 	writeTestSSHConfig(t, home)
 
@@ -588,7 +587,7 @@ func setupPullTest(t *testing.T) (ct *Container, hostDir, containerDir string) {
 
 	logger := testLogger(t)
 	ct = &Container{
-		Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger)},
+		Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger), env: []string{fakeSSHEnv + "=1"}},
 		Logger: logger,
 		Name:   "md-test",
 		Repos: []Repo{{
@@ -607,7 +606,6 @@ func setupPullTest(t *testing.T) (ct *Container, hostDir, containerDir string) {
 
 func setupMultiBranchPullTest(t *testing.T) (ct *Container, hostDir, containerDir string) {
 	ctx := t.Context()
-	fakeSSH(t)
 	home := t.TempDir()
 	writeTestSSHConfig(t, home)
 
@@ -637,7 +635,7 @@ func setupMultiBranchPullTest(t *testing.T) (ct *Container, hostDir, containerDi
 
 	logger := testLogger(t)
 	ct = &Container{
-		Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger)},
+		Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger), env: []string{fakeSSHEnv + "=1"}},
 		Logger: logger,
 		Name:   "md-test",
 		Repos: []Repo{{
@@ -1617,7 +1615,8 @@ func TestSubmoduleTree(t *testing.T) {
 	})
 }
 
-func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with t.Setenv.
+func TestContainer(t *testing.T) {
+	t.Parallel()
 	t.Run("launch_rejects_invalid_object_copy_threshold", func(t *testing.T) {
 		t.Parallel()
 		c := &Container{}
@@ -1637,10 +1636,9 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		})
 	})
 	t.Run("configure_global_git_identity_uses_host_global_config", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
-		fakeSSH(t)
 		sshLogPath := filepath.Join(t.TempDir(), "ssh.log")
-		t.Setenv(fakeSSHLogEnv, sshLogPath)
 		home := t.TempDir()
 		writeTestSSHConfig(t, home)
 		config := filepath.Join(t.TempDir(), "gitconfig")
@@ -1653,7 +1651,13 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				XDGConfigHome: filepath.Join(home, ".config"),
 				Logger:        logger,
 				Runtime:       testRunningRuntime(t, logger),
-				env:           []string{"GIT_CONFIG_GLOBAL=" + config, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_COUNT=0"},
+				env: []string{
+					fakeSSHEnv + "=1",
+					fakeSSHLogEnv + "=" + sshLogPath,
+					"GIT_CONFIG_GLOBAL=" + config,
+					"GIT_CONFIG_NOSYSTEM=1",
+					"GIT_CONFIG_COUNT=0",
+				},
 			},
 			Logger: logger,
 			Name:   "md-test",
@@ -1674,9 +1678,9 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			}
 		}
 	})
-	t.Run("configure_container_remotes_propagates_git_identity", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("configure_container_remotes_propagates_git_identity", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
-		fakeSSH(t)
 		home := t.TempDir()
 		writeTestSSHConfig(t, home)
 		hostDir := t.TempDir()
@@ -1689,7 +1693,7 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 
 		logger := testLogger(t)
 		ct := &Container{
-			Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger)},
+			Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger), env: []string{fakeSSHEnv + "=1"}},
 			Logger: logger,
 			Name:   "md-test",
 			Repos: []Repo{{
@@ -1753,7 +1757,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("Launch invoked runtime before branch validation:\n%s", logData)
 		}
 	})
-	t.Run("operations_reject_extra_branch_tracking_primary", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("operations_reject_extra_branch_tracking_primary", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, hostDir, _ := setupMultiBranchPullTest(t)
 		runTestGit(t, ctx, hostDir, "config", "branch.feature.remote", ".")
@@ -1776,7 +1781,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			}
 		}
 	})
-	t.Run("diff_rejects_host_branch_without_upstream", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("diff_rejects_host_branch_without_upstream", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, hostDir, _ := setupPullTest(t)
 		runTestGit(t, ctx, hostDir, "branch", "--unset-upstream", "main")
@@ -1786,7 +1792,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("Diff error = %v, want missing host upstream repair command", err)
 		}
 	})
-	t.Run("diff_resolves_defaults_without_altering_mapping", func(t *testing.T) { //nolint:paralleltest // setupPullTest uses t.Setenv.
+	t.Run("diff_resolves_defaults_without_altering_mapping", func(t *testing.T) {
+		t.Parallel()
 		ct, _, _ := setupPullTest(t)
 		ct.Repos[0].DefaultBranch = ""
 		configured := ct.Repos[0]
@@ -1797,7 +1804,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("configured mapping changed: got %+v, want %+v", ct.Repos[0], configured)
 		}
 	})
-	t.Run("diff_exit_status_flags_report_differences", func(t *testing.T) { //nolint:paralleltest // setupPullTest uses t.Setenv.
+	t.Run("diff_exit_status_flags_report_differences", func(t *testing.T) {
+		t.Parallel()
 		for _, test := range []struct {
 			name       string
 			args       []string
@@ -1809,7 +1817,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			{name: "quiet", args: []string{"--quiet"}, dirty: true, wantErr: true},
 			{name: "no_differences", args: []string{"--exit-code"}},
 		} {
-			t.Run(test.name, func(t *testing.T) { //nolint:paralleltest // setupPullTest uses t.Setenv.
+			t.Run(test.name, func(t *testing.T) {
+				t.Parallel()
 				ct, hostDir, containerDir := setupPullTest(t)
 				if test.dirty {
 					writeTestFile(t, filepath.Join(containerDir, "shared.txt"), "different\n")
@@ -1832,7 +1841,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			})
 		}
 	})
-	t.Run("diff_forwards_base_notes_with_exit_status_flags", func(t *testing.T) { //nolint:paralleltest // setupPullTest uses t.Setenv.
+	t.Run("diff_forwards_base_notes_with_exit_status_flags", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, _, containerDir := setupPullTest(t)
 		runTestGit(t, ctx, containerDir, "update-ref", "-d", containerSyncRefPrefix+"main")
@@ -1847,7 +1857,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Errorf("Diff stderr = %q, want the missing sync point note", stderr.String())
 		}
 	})
-	t.Run("host_upstream_repair_command_targets_mapped_repo", func(t *testing.T) { //nolint:paralleltest // setupPullTest uses t.Setenv.
+	t.Run("host_upstream_repair_command_targets_mapped_repo", func(t *testing.T) {
+		t.Parallel()
 		ct, hostDir, _ := setupPullTest(t)
 		runTestGit(t, t.Context(), hostDir, "branch", "--unset-upstream", "main")
 
@@ -1912,7 +1923,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			})
 		}
 	})
-	t.Run("diff_guides_mapped_host_branch_repairs", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("diff_guides_mapped_host_branch_repairs", func(t *testing.T) {
+		t.Parallel()
 		for _, test := range []struct {
 			name        string
 			setup       func(*testing.T, *Container, string, string)
@@ -1971,7 +1983,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				commandArgs: []string{"branch", "--set-upstream-to=origin/main", "main"},
 			},
 		} {
-			t.Run(test.name, func(t *testing.T) { //nolint:paralleltest // setupPullTest uses t.Setenv.
+			t.Run(test.name, func(t *testing.T) {
+				t.Parallel()
 				ct, hostDir, containerDir := setupPullTest(t)
 				test.setup(t, ct, hostDir, containerDir)
 				err := ct.Diff(t.Context(), io.Discard, io.Discard, RepoTarget{}, nil)
@@ -1982,7 +1995,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			})
 		}
 	})
-	t.Run("diff_guides_secondary_branch_away_from_primary", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("diff_guides_secondary_branch_away_from_primary", func(t *testing.T) {
+		t.Parallel()
 		ct, hostDir, _ := setupMultiBranchPullTest(t)
 		runTestGit(t, t.Context(), hostDir, "config", "branch.feature.remote", ".")
 		runTestGit(t, t.Context(), hostDir, "config", "branch.feature.merge", "refs/heads/main")
@@ -1993,7 +2007,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("Diff error = %v, want local-primary repair command", err)
 		}
 	})
-	t.Run("diff_resolves_legacy_defaults_before_host_upstream_validation", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("diff_resolves_legacy_defaults_before_host_upstream_validation", func(t *testing.T) {
+		t.Parallel()
 		ct, hostDir, _ := setupPullTest(t)
 		ct.Repos[0].Remotes = nil
 		ct.Repos[0].DefaultRemote = ""
@@ -2010,7 +2025,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("Diff error contains malformed repair command: %v", err)
 		}
 	})
-	t.Run("diff_preserves_ambiguous_legacy_default_diagnostic", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("diff_preserves_ambiguous_legacy_default_diagnostic", func(t *testing.T) {
+		t.Parallel()
 		ct, hostDir, _ := setupPullTest(t)
 		runTestGit(t, t.Context(), hostDir, "remote", "rename", "origin", "first")
 		runTestGit(t, t.Context(), hostDir, "remote", "add", "second", "/dev/null")
@@ -2180,16 +2196,20 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		}
 	})
 	t.Run("diff_preserves_upstream_ssh_failure", func(t *testing.T) {
+		t.Parallel()
 		ct, _, _ := setupPullTest(t)
-		t.Setenv(fakeSSHFailureMatchEnv, "branch.main.remote")
-		t.Setenv(fakeSSHFailureTextEnv, "ssh: connect to host md-test port 22: Connection refused")
+		ct.env = append(ct.env,
+			fakeSSHFailureMatchEnv+"=branch.main.remote",
+			fakeSSHFailureTextEnv+"=ssh: connect to host md-test port 22: Connection refused",
+		)
 
 		err := ct.Diff(t.Context(), io.Discard, io.Discard, RepoTarget{}, nil)
 		if err == nil || !strings.Contains(err.Error(), "Connection refused") || strings.Contains(err.Error(), "has no configured upstream") {
 			t.Fatalf("Diff error = %v, want classified SSH failure", err)
 		}
 	})
-	t.Run("diff_preserves_upstream_path_failure", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("diff_preserves_upstream_path_failure", func(t *testing.T) {
+		t.Parallel()
 		ct, _, _ := setupPullTest(t)
 		missingPath := filepath.ToSlash(filepath.Join(t.TempDir(), "missing"))
 		ct.Repos[0].ContainerPath = missingPath
@@ -2199,7 +2219,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("Diff error = %v, want classified container path failure", err)
 		}
 	})
-	t.Run("diff_repairs_missing_and_malformed_container_upstreams", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("diff_repairs_missing_and_malformed_container_upstreams", func(t *testing.T) {
+		t.Parallel()
 		for _, test := range []struct {
 			name  string
 			setup func(*testing.T, string)
@@ -2211,7 +2232,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				runTestGit(t, t.Context(), dir, "config", "branch.main.merge", "refs/tags/main")
 			}},
 		} {
-			t.Run(test.name, func(t *testing.T) { //nolint:paralleltest // setupPullTest uses t.Setenv.
+			t.Run(test.name, func(t *testing.T) {
+				t.Parallel()
 				ct, _, containerDir := setupPullTest(t)
 				test.setup(t, containerDir)
 				err := ct.Diff(t.Context(), io.Discard, io.Discard, RepoTarget{}, nil)
@@ -2222,9 +2244,12 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		}
 	})
 	t.Run("diff_preserves_final_ssh_failure", func(t *testing.T) {
+		t.Parallel()
 		ct, _, _ := setupPullTest(t)
-		t.Setenv(fakeSSHFailureMatchEnv, "GIT_OPTIONAL_LOCKS=0")
-		t.Setenv(fakeSSHFailureTextEnv, "ssh: connection reset by peer")
+		ct.env = append(ct.env,
+			fakeSSHFailureMatchEnv+"=GIT_OPTIONAL_LOCKS=0",
+			fakeSSHFailureTextEnv+"=ssh: connection reset by peer",
+		)
 
 		err := ct.Diff(t.Context(), io.Discard, io.Discard, RepoTarget{}, nil)
 		if err == nil || !strings.Contains(err.Error(), `running diff in container "md-test" over SSH`) || !strings.Contains(err.Error(), "connection reset by peer") {
@@ -2235,10 +2260,13 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		}
 	})
 	t.Run("diff_preserves_final_ssh_exit_one_diagnostic", func(t *testing.T) {
+		t.Parallel()
 		ct, _, _ := setupPullTest(t)
-		t.Setenv(fakeSSHFailureMatchEnv, "GIT_OPTIONAL_LOCKS=0")
-		t.Setenv(fakeSSHFailureStatusEnv, "1")
-		t.Setenv(fakeSSHFailureTextEnv, "fatal: simulated remote Git failure")
+		ct.env = append(ct.env,
+			fakeSSHFailureMatchEnv+"=GIT_OPTIONAL_LOCKS=0",
+			fakeSSHFailureStatusEnv+"=1",
+			fakeSSHFailureTextEnv+"=fatal: simulated remote Git failure",
+		)
 
 		err := ct.Diff(t.Context(), io.Discard, io.Discard, RepoTarget{}, &DiffOpts{Args: []string{"--exit-code"}})
 		if err == nil || errors.Is(err, ErrDiffFound) || !strings.Contains(err.Error(), `running diff in container "md-test" over SSH`) || !strings.Contains(err.Error(), "fatal: simulated remote Git failure") {
@@ -2249,10 +2277,13 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		}
 	})
 	t.Run("diff_forwards_stderr_when_differences_are_found", func(t *testing.T) {
+		t.Parallel()
 		ct, _, _ := setupPullTest(t)
-		t.Setenv(fakeSSHFailureMatchEnv, "GIT_OPTIONAL_LOCKS=0")
-		t.Setenv(fakeSSHFailureStatusEnv, strconv.Itoa(diffFoundSSHExitCode))
-		t.Setenv(fakeSSHFailureTextEnv, "warning: simulated Git warning")
+		ct.env = append(ct.env,
+			fakeSSHFailureMatchEnv+"=GIT_OPTIONAL_LOCKS=0",
+			fakeSSHFailureStatusEnv+"="+strconv.Itoa(diffFoundSSHExitCode),
+			fakeSSHFailureTextEnv+"=warning: simulated Git warning",
+		)
 		var stderr bytes.Buffer
 
 		err := ct.Diff(t.Context(), io.Discard, &stderr, RepoTarget{}, &DiffOpts{Args: []string{"--quiet"}})
@@ -2263,7 +2294,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("Diff stderr = %q, want forwarded Git warning", got)
 		}
 	})
-	t.Run("diff_rejects_changed_host_branch_upstream", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("diff_rejects_changed_host_branch_upstream", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, hostDir, containerDir := setupPullTest(t)
 		runTestGit(t, ctx, hostDir, "push", "-q", "origin", "main:release")
@@ -2287,7 +2319,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Errorf("container branch merge ref = %q, want refs/heads/release", got)
 		}
 	})
-	t.Run("diff_rejects_changed_extra_branch_upstream", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("diff_rejects_changed_extra_branch_upstream", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, hostDir, containerDir := setupMultiBranchPullTest(t)
 		runTestGit(t, ctx, containerDir, "switch", "-q", "-c", "feature", "origin/feature")
@@ -2303,7 +2336,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("container feature merge ref after Diff = %q, want unchanged refs/heads/feature", got)
 		}
 	})
-	t.Run("revive_recovers_missing_local_upstream", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("revive_recovers_missing_local_upstream", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, hostDir, containerDir := setupPullTest(t)
 		runTestGit(t, ctx, hostDir, "branch", "agy", "origin/main")
@@ -2334,7 +2368,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("recovery moved existing agy to %q, want %q", got, want)
 		}
 	})
-	t.Run("revive_missing_local_upstream_absent_in_container", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("revive_missing_local_upstream_absent_in_container", func(t *testing.T) {
+		t.Parallel()
 		ct, hostDir, _ := setupPullTest(t)
 		runTestGit(t, t.Context(), hostDir, "config", "branch.main.remote", ".")
 		runTestGit(t, t.Context(), hostDir, "config", "branch.main.merge", "refs/heads/agy")
@@ -2346,7 +2381,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("agy exists = %v, err = %v, want absent", exists, err)
 		}
 	})
-	t.Run("diff_syncs_local_branch_upstream", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("diff_syncs_local_branch_upstream", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, hostDir, containerDir := setupPullTest(t)
 		runTestGit(t, ctx, hostDir, "branch", "migration", "origin/main")
@@ -2377,7 +2413,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Errorf("container branch remote = %q, want .", got)
 		}
 	})
-	t.Run("diff_reports_container_work_since_the_last_pull", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("diff_reports_container_work_since_the_last_pull", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, _, containerDir := setupPullTest(t)
 		syncPoint := runTestGit(t, ctx, containerDir, "rev-parse", containerSyncRefPrefix+"main")
@@ -2414,7 +2451,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("full diff --name-only = %q, want %q", got, want)
 		}
 	})
-	t.Run("mapped_submodule_sync", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("mapped_submodule_sync", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, source, _ := setupPullTest(t)
 		host, dst := canonicalTempDir(t), canonicalTempDir(t)
@@ -2543,16 +2581,17 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		}
 	})
 	t.Run("diff_uses_immediate_superproject_pin", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, source, _ := setupPullTest(t)
-		t.Setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
+		ct.env = append(ct.env, "GIT_ALLOW_PROTOCOL=file:ssh")
 		host, dst := canonicalTempDir(t), canonicalTempDir(t)
 		const modulePath = "outer/lib/dep"
 		for _, root := range []string{host, dst} {
 			runTestGit(t, ctx, root, "init", "-q", "--initial-branch=main")
-			runTestGit(t, ctx, root, "submodule", "add", "-q", source, "outer")
+			runTestGit(t, ctx, root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "outer")
 			parent := filepath.Join(root, "outer")
-			runTestGit(t, ctx, parent, "submodule", "add", "-q", "--name", "different-name", source, "lib/dep")
+			runTestGit(t, ctx, parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "--name", "different-name", source, "lib/dep")
 			runTestGit(t, ctx, parent, "commit", "-qm", "pin nested submodule")
 			runTestGit(t, ctx, root, "add", "outer")
 			runTestGit(t, ctx, root, "commit", "-qm", "pin outer submodule")
@@ -2602,14 +2641,15 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		}
 	})
 	t.Run("pinned_submodule_preserves_branch_history", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, source, _ := setupPullTest(t)
-		t.Setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
+		ct.env = append(ct.env, "GIT_ALLOW_PROTOCOL=file:ssh")
 		host, dst := canonicalTempDir(t), canonicalTempDir(t)
 		runTestGit(t, ctx, host, "init", "-q", "--initial-branch=main")
 		runTestGit(t, ctx, host, "config", "user.name", "Test")
 		runTestGit(t, ctx, host, "config", "user.email", "test@test")
-		runTestGit(t, ctx, host, "submodule", "add", "-q", source, "dep")
+		runTestGit(t, ctx, host, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "dep")
 		runTestGit(t, ctx, host, "commit", "-qm", "pin submodule")
 		hm, cm := filepath.Join(host, "dep"), filepath.Join(dst, "dep")
 		runTestGit(t, ctx, hm, "config", "user.name", "Test")
@@ -2668,7 +2708,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Fatalf("host commits included in branch diff: %s", diff.String())
 		}
 	})
-	t.Run("fetch_without_commit_preserves_unintegrated_diff", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("fetch_without_commit_preserves_unintegrated_diff", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, hostDir, containerDir := setupPullTest(t)
 		previousSync := runTestGit(t, ctx, containerDir, "rev-parse", containerSyncRefPrefix+"main")
@@ -2707,7 +2748,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			t.Errorf("diff --name-only = %q, want %q", got, want)
 		}
 	})
-	t.Run("pull_refreshes_changed_push_remote", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+	t.Run("pull_refreshes_changed_push_remote", func(t *testing.T) {
+		t.Parallel()
 		ctx := t.Context()
 		ct, hostDir, containerDir := setupPullTest(t)
 		publishDir := filepath.Join(t.TempDir(), "publish.git")
@@ -2854,9 +2896,10 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		}
 	})
 	t.Run("FetchRecursive", func(t *testing.T) {
-		t.Setenv("CDPATH", ".")
+		t.Parallel()
 		ctx := t.Context()
 		c, host, root := setupMultiBranchPullTest(t)
+		c.env = append(c.env, "CDPATH=.")
 		initRepo := func() string {
 			dir := t.TempDir()
 			runTestGit(t, ctx, dir, "init", "-q", "--initial-branch=main")
@@ -2982,12 +3025,13 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		}
 	})
 	t.Run("pushSubmodules", func(t *testing.T) {
+		t.Parallel()
 		t.Run("remote_fallback", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
-			fakeSSH(t)
-			t.Setenv("CDPATH", ".")
-			t.Setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
-			ct := &Container{Client: testClient(t), Logger: testLogger(t), Name: "md-test"}
+			client := testClient(t)
+			client.env = []string{fakeSSHEnv + "=1", "CDPATH=.", "GIT_ALLOW_PROTOCOL=file:ssh"}
+			ct := &Container{Client: client, Logger: testLogger(t), Name: "md-test"}
 			host, child, dst := canonicalTempDir(t), canonicalTempDir(t), canonicalTempDir(t)
 			leaf := canonicalTempDir(t)
 			for _, dir := range []string{host, child, leaf} {
@@ -2996,17 +3040,17 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				runTestGit(t, ctx, dir, "config", "user.email", "test@example.invalid")
 			}
 			runTestGit(t, ctx, leaf, "commit", "-qm", "leaf", "--allow-empty")
-			runTestGit(t, ctx, child, "submodule", "add", "-q", leaf, "nested")
+			runTestGit(t, ctx, child, "-c", "protocol.file.allow=always", "submodule", "add", "-q", leaf, "nested")
 			runTestGit(t, ctx, child, "config", "--file", ".gitmodules", "submodule.nested.url", "../leaf.git")
 			runTestGit(t, ctx, child, "add", ".gitmodules")
 			runTestGit(t, ctx, child, "commit", "-qm", "pin nested module")
-			runTestGit(t, ctx, host, "submodule", "add", "-q", "--name", "library", child, "lib with space")
+			runTestGit(t, ctx, host, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "--name", "library", child, "lib with space")
 			runTestGit(t, ctx, host, "config", "--file", ".gitmodules", "submodule.library.url", "git@example.invalid:org/child.git")
 			runTestGit(t, ctx, host, "add", ".gitmodules")
 			runTestGit(t, ctx, host, "commit", "-qm", "pin child module")
 			hostChild := filepath.Join(host, "lib with space")
 			runTestGit(t, ctx, hostChild, "config", "--local", "submodule.nested.url", leaf)
-			runTestGit(t, ctx, hostChild, "submodule", "update", "--init")
+			runTestGit(t, ctx, hostChild, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
 			for _, dir := range []string{hostChild, filepath.Join(hostChild, "nested")} {
 				runTestGit(t, ctx, dir, "remote", "remove", "origin")
 			}
@@ -3034,10 +3078,9 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			tagRegexp string
 		}{{"full", false, "^v-"}, {"shallow", true, "^v-"}, {"shallow_no_tags", true, ""}} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				shallow := tc.shallow
 				ctx := t.Context()
-				fakeSSH(t)
-				t.Setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
 				newRepo := func(name string) string {
 					dir := filepath.Join(t.TempDir(), name)
 					runTestGit(t, ctx, "", "init", "-q", "--initial-branch=main", dir)
@@ -3102,9 +3145,12 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				}
 				dst := filepath.Join(t.TempDir(), "container")
 				runTestGit(t, ctx, "", "clone", "-q", "--no-local", host, dst)
-				ct := &Container{Client: testClient(t), Logger: testLogger(t), Name: "md-test"}
+				client := testClient(t)
+				client.env = []string{fakeSSHEnv + "=1", "GIT_ALLOW_PROTOCOL=file:ssh"}
+				ct := &Container{Client: client, Logger: testLogger(t), Name: "md-test"}
 				var stderr bytes.Buffer
 
+				//nolint:paralleltest // Subsequent error subtest requires the repository populated by valid.
 				if !t.Run("valid", func(t *testing.T) {
 					ctx := t.Context()
 					if err := ct.pushSubmodules(ctx, io.Discard, &stderr, filepath.ToSlash(dst), host, tc.tagRegexp, true); err != nil {
@@ -3172,7 +3218,7 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 						runTestGit(t, ctx, dst, "clone", "-q", module, name)
 					}
 					runTestGit(t, ctx, dst, "add", "embedded")
-					runTestGit(t, ctx, dst, "submodule", "add", "-q", module, "in-place")
+					runTestGit(t, ctx, dst, "-c", "protocol.file.allow=always", "submodule", "add", "-q", module, "in-place")
 					tree, err := ct.DiscoverSubmodules(ctx, 0)
 					if err != nil || len(tree) != 1 || len(tree[0].Children) != 1 {
 						t.Fatalf("discover initialized module tree: %+v, %v", tree, err)
@@ -3205,15 +3251,15 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 					if err := os.Rename(leaf.GitDir, filepath.Join(t.TempDir(), "old-module")); err != nil {
 						t.Fatal(err)
 					}
-					t.Setenv(fakeSSHFailureMatchEnv, " config --null --list")
-					t.Setenv(fakeSSHFailureStatusEnv, "1")
+					prevEnv := slices.Clone(ct.env)
+					ct.env = append(ct.env, fakeSSHFailureMatchEnv+"= config --null --list", fakeSSHFailureStatusEnv+"=1")
 					if _, err := ct.FetchRecursive(ctx, io.Discard, &stderr, 0, nil); err == nil {
 						t.Fatal("interrupted module initialization succeeded")
 					}
 					if _, err := os.Stat(filepath.Join(leaf.GitDir, "HEAD")); !os.IsNotExist(err) {
 						t.Fatalf("partial module initialization retained: %v", err)
 					}
-					t.Setenv(fakeSSHFailureMatchEnv, "")
+					ct.env = prevEnv
 					snapshot, err = ct.FetchRecursive(ctx, io.Discard, &stderr, 0, &FetchOpts{Commit: true})
 					if err != nil {
 						t.Fatalf("fetch pending detached work: %v: %s", err, stderr.String())
@@ -3275,7 +3321,7 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 						before := runTestGit(t, ctx, parentPath, "rev-parse", "HEAD")
 						runTestGit(t, ctx, parentPath, "rm", "-qr", "replacement")
 						source := newRepo("replacement-source")
-						runTestGit(t, ctx, parentPath, "submodule", "add", "-q", "--name", "new-module", source, "replacement")
+						runTestGit(t, ctx, parentPath, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "--name", "new-module", source, "replacement")
 						want := runTestGit(t, ctx, source, "rev-parse", "HEAD")
 						for _, opts := range []*FetchOpts{nil, {Commit: true}} {
 							result, err := ct.FetchRecursive(ctx, io.Discard, &stderr, 0, opts)
@@ -3831,7 +3877,9 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		}
 	})
 	t.Run("Pull", func(t *testing.T) {
-		t.Run("rejects_existing_rebase", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Parallel()
+		t.Run("rejects_existing_rebase", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, _ := setupPullTest(t)
 			previousTip := runTestGit(t, ctx, hostDir, "rev-parse", "refs/remotes/md-test/main")
@@ -3866,7 +3914,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("tracking ref = %q, want unchanged %q", got, previousTip)
 			}
 		})
-		t.Run("rejects_dirty_host_worktree", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("rejects_dirty_host_worktree", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			previousTip := runTestGit(t, ctx, hostDir, "rev-parse", "refs/remotes/md-test/main")
@@ -3882,7 +3931,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("tracking ref = %q, want unchanged previous container tip", got)
 			}
 		})
-		t.Run("allows_untracked_host_files", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("allows_untracked_host_files", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			untrackedPath := filepath.Join(hostDir, "scratch.txt")
@@ -3905,7 +3955,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("scratch.txt = %q, want preserved untracked contents", got)
 			}
 		})
-		t.Run("retains_container_only_submodule_commits", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("retains_container_only_submodule_commits", func(t *testing.T) {
+			t.Parallel()
 			// newSource returns a repository that never receives the container's
 			// submodule commits, so a host checkout can only find them in what
 			// Pull transferred.
@@ -3971,7 +4022,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				source := runTestGit(t, ctx, hostDir, "config", "--file", ".gitmodules", "submodule.dep.url")
 				runTestGit(t, ctx, "", "--git-dir="+store, "fetch", "-q", source, "+refs/heads/*:refs/remotes/origin/*")
 			}
-			t.Run("fresh_host", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+			t.Run("fresh_host", func(t *testing.T) {
+				t.Parallel()
 				ct, hostDir, pin := setup(t)
 				// The host has never initialized the submodule.
 				first := pin("first\n")
@@ -3985,7 +4037,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				pull(t, ct)
 				assertCheckout(t, hostDir, "dep", second)
 			})
-			t.Run("nested", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+			t.Run("nested", func(t *testing.T) {
+				t.Parallel()
 				ct, hostDir, containerDir := setupPullTest(t)
 				dep := addModule(t, containerDir, "dep")
 				leaf := addModule(t, dep, "leaf")
@@ -4002,7 +4055,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 					t.Fatalf("host nested submodule HEAD = %s, want %s", got, second)
 				}
 			})
-			t.Run("unmapped_checkout", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+			t.Run("unmapped_checkout", func(t *testing.T) {
+				t.Parallel()
 				ctx := t.Context()
 				ct, hostDir, pin := setup(t)
 				// Pull then updates only refs, so it leaves the worktree alone.
@@ -4016,7 +4070,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 					t.Fatalf("submodule checked out on an unmapped branch: %v", err)
 				}
 			})
-			t.Run("leaves_local_work", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+			t.Run("leaves_local_work", func(t *testing.T) {
+				t.Parallel()
 				ctx := t.Context()
 				ct, hostDir, pin := setup(t)
 				first := pin("first\n")
@@ -4044,14 +4099,16 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 					t.Fatalf("moved host submodule changed to %s, want %s", got, moved)
 				}
 			})
-			t.Run("legacy_bare_store", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+			t.Run("legacy_bare_store", func(t *testing.T) {
+				t.Parallel()
 				ct, hostDir, pin := setup(t)
 				first := pin("first\n")
 				legacyStore(t, hostDir)
 				pull(t, ct)
 				assertCheckout(t, hostDir, "dep", first)
 			})
-			t.Run("legacy_bare_store_after_failed_update", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+			t.Run("legacy_bare_store_after_failed_update", func(t *testing.T) {
+				t.Parallel()
 				ctx := t.Context()
 				ct, hostDir, pin := setup(t)
 				first := pin("first\n")
@@ -4071,7 +4128,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				assertCheckout(t, hostDir, "dep", first)
 			})
 		})
-		t.Run("uses_fully_qualified_remote_tracking_ref", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("uses_fully_qualified_remote_tracking_ref", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			containerTip := runTestGit(t, ctx, containerDir, "rev-parse", "main")
@@ -4085,7 +4143,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("host main = %q, want container tip %q", got, containerTip)
 			}
 		})
-		t.Run("uses_fully_qualified_local_branch_ref", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("uses_fully_qualified_local_branch_ref", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			writeTestFile(t, filepath.Join(hostDir, "host.txt"), "host\n")
@@ -4111,7 +4170,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("current branch = %q, want restored other", got)
 			}
 		})
-		t.Run("restores_detached_head", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("restores_detached_head", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			writeTestFile(t, filepath.Join(hostDir, "host.txt"), "host\n")
@@ -4139,7 +4199,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("container.txt = %q, want integrated container commit", got)
 			}
 		})
-		t.Run("leaves_conflicting_rebase_for_manual_resolution", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("leaves_conflicting_rebase_for_manual_resolution", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			previousSync := runTestGit(t, ctx, containerDir, "rev-parse", containerSyncRefPrefix+"main")
@@ -4173,7 +4234,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("sync point after failed Pull = %q, want unchanged %q", got, previousSync)
 			}
 		})
-		t.Run("later_branch_failure_keeps_all_integration_points", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("later_branch_failure_keeps_all_integration_points", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupMultiBranchPullTest(t)
 			runTestGit(t, ctx, containerDir, "branch", "feature", "origin/feature")
@@ -4205,7 +4267,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				}
 			}
 		})
-		t.Run("integrates_unchanged_tracking_tip_after_host_reset", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("integrates_unchanged_tracking_tip_after_host_reset", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			containerTip := runTestGit(t, ctx, containerDir, "rev-parse", "main")
@@ -4218,7 +4281,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("host main = %q, want container tip %q", got, containerTip)
 			}
 		})
-		t.Run("fast_forwards_after_previous_pull", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("fast_forwards_after_previous_pull", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			writeTestFile(t, filepath.Join(containerDir, "container.txt"), "container v2\n")
@@ -4232,7 +4296,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("host container.txt = %q, want container v2", got)
 			}
 		})
-		t.Run("replaces_amended_container_commit", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("replaces_amended_container_commit", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			writeTestFile(t, filepath.Join(containerDir, "shared.txt"), "container v2\n")
@@ -4245,7 +4310,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("host shared.txt = %q, want container v2", got)
 			}
 		})
-		t.Run("rebases_host_commits_after_amended_container_commit", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("rebases_host_commits_after_amended_container_commit", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			writeTestFile(t, filepath.Join(hostDir, "host.txt"), "host change\n")
@@ -4264,7 +4330,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("host host.txt = %q, want host change", got)
 			}
 		})
-		t.Run("rebases_divergent_host_history_after_container_rewrite", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("rebases_divergent_host_history_after_container_rewrite", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			runTestGit(t, ctx, hostDir, "reset", "--hard", "origin/main")
@@ -4284,9 +4351,9 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("host.txt = %q, want preserved divergent host commit", got)
 			}
 		})
-		t.Run("does_not_update_container_branch", func(t *testing.T) { //nolint:paralleltest // fakeSSH changes process environment.
+		t.Run("does_not_update_container_branch", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
-			fakeSSH(t)
 			home := t.TempDir()
 			writeTestSSHConfig(t, home)
 
@@ -4316,7 +4383,7 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
 
 			ct := &Container{
-				Client: &Client{Home: home, Logger: testLogger(t), Runtime: testRunningRuntime(t, testLogger(t))},
+				Client: &Client{Home: home, Logger: testLogger(t), Runtime: testRunningRuntime(t, testLogger(t)), env: []string{fakeSSHEnv + "=1"}},
 				Logger: testLogger(t),
 				Name:   "md-test",
 				Repos: []Repo{{
@@ -4342,10 +4409,9 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			}
 		})
 		t.Run("commits_uncommitted_changes", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
-			fakeSSH(t)
 			sshLogPath := filepath.Join(t.TempDir(), "ssh.log")
-			t.Setenv(fakeSSHLogEnv, sshLogPath)
 			home := t.TempDir()
 			writeTestSSHConfig(t, home)
 
@@ -4368,7 +4434,12 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
 
 			ct := &Container{
-				Client: &Client{Home: home, Logger: testLogger(t), Runtime: testRunningRuntime(t, testLogger(t))},
+				Client: &Client{
+					Home:    home,
+					Logger:  testLogger(t),
+					Runtime: testRunningRuntime(t, testLogger(t)),
+					env:     []string{fakeSSHEnv + "=1", fakeSSHLogEnv + "=" + sshLogPath},
+				},
 				Logger: testLogger(t),
 				Name:   "md-test",
 				Repos: []Repo{{
@@ -4405,7 +4476,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("missing commit in ssh command:\n%s", sshLog)
 			}
 		})
-		t.Run("hooks_reject_container_commit", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("hooks_reject_container_commit", func(t *testing.T) {
+			t.Parallel()
 			if runtime.GOOS == "windows" {
 				t.Skip("Git hooks require a POSIX executable in this test")
 			}
@@ -4419,7 +4491,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("Pull with rejecting hooks error = %v, want a committing error", err)
 			}
 		})
-		t.Run("no_verify_skips_container_hooks", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("no_verify_skips_container_hooks", func(t *testing.T) {
+			t.Parallel()
 			if runtime.GOOS == "windows" {
 				t.Skip("Git hooks require a POSIX executable in this test")
 			}
@@ -4435,9 +4508,9 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("host container.txt = %q, want container", got)
 			}
 		})
-		t.Run("multiple_mapped_branches", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("multiple_mapped_branches", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
-			fakeSSH(t)
 			home := t.TempDir()
 			writeTestSSHConfig(t, home)
 
@@ -4476,7 +4549,7 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			var log bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(io.MultiWriter(&log, testLogWriter{t: t}), testLoggerOptions()))
 			ct := &Container{
-				Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger)},
+				Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger), env: []string{fakeSSHEnv + "=1"}},
 				Logger: logger,
 				Name:   "md-test",
 				Repos: []Repo{{
@@ -4508,7 +4581,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("current branch = %q, want main", got)
 			}
 		})
-		t.Run("preserves_completed_branches_and_later_conflicting_rebase", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("preserves_completed_branches_and_later_conflicting_rebase", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupMultiBranchPullTest(t)
 
@@ -4554,9 +4628,9 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("tracked status after partial Pull = %q, want unresolved feature.txt conflict", got)
 			}
 		})
-		t.Run("deleted_source_branch_is_rejected", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("deleted_source_branch_is_rejected", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
-			fakeSSH(t)
 			home := t.TempDir()
 			writeTestSSHConfig(t, home)
 
@@ -4591,7 +4665,7 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
 
 			ct := &Container{
-				Client: &Client{Home: home, Logger: testLogger(t), Runtime: testRunningRuntime(t, testLogger(t))},
+				Client: &Client{Home: home, Logger: testLogger(t), Runtime: testRunningRuntime(t, testLogger(t)), env: []string{fakeSSHEnv + "=1"}},
 				Logger: testLogger(t),
 				Name:   "md-test",
 				Repos: []Repo{{
@@ -4617,13 +4691,16 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 		})
 	})
 	t.Run("Push", func(t *testing.T) {
-		t.Run("skips_backups_for_preserved_history", func(t *testing.T) { //nolint:paralleltest // setup uses t.Setenv.
+		t.Parallel()
+		t.Run("skips_backups_for_preserved_history", func(t *testing.T) {
+			t.Parallel()
 			for _, advance := range []bool{false, true} {
 				name := "unchanged"
 				if advance {
 					name = "fast_forward"
 				}
-				t.Run(name, func(t *testing.T) { //nolint:paralleltest // setup uses t.Setenv.
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
 					ctx := t.Context()
 					ct, hostDir, containerDir := setupMultiBranchPullTest(t)
 					runTestGit(t, ctx, containerDir, "branch", "feature", "origin/feature")
@@ -4655,9 +4732,11 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				})
 			}
 		})
-		t.Run("backs_up_lost_history", func(t *testing.T) { //nolint:paralleltest // setup uses t.Setenv.
+		t.Run("backs_up_lost_history", func(t *testing.T) {
+			t.Parallel()
 			for _, scenario := range []string{"ahead", "diverged", "dirty", "detached", "unmapped_branch"} {
-				t.Run(scenario, func(t *testing.T) { //nolint:paralleltest // setup uses t.Setenv.
+				t.Run(scenario, func(t *testing.T) {
+					t.Parallel()
 					ctx := t.Context()
 					ct, hostDir, containerDir := setupPullTest(t)
 					switch scenario {
@@ -4694,13 +4773,15 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			}
 		})
 
-		t.Run("backs_up_checked_out_local_upstream", func(t *testing.T) { //nolint:paralleltest // setup uses t.Setenv.
+		t.Run("backs_up_checked_out_local_upstream", func(t *testing.T) {
+			t.Parallel()
 			for _, dirty := range []bool{false, true} {
 				name := "committed"
 				if dirty {
 					name = "dirty"
 				}
-				t.Run(name, func(t *testing.T) { //nolint:paralleltest // setup uses t.Setenv.
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
 					ctx := t.Context()
 					ct, hostDir, containerDir := setupPullTest(t)
 					runTestGit(t, ctx, hostDir, "branch", "base", "main")
@@ -4767,7 +4848,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			}
 		})
 
-		t.Run("ancestry_error_aborts_reset", func(t *testing.T) { //nolint:paralleltest // setup uses t.Setenv.
+		t.Run("ancestry_error_aborts_reset", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, _, containerDir := setupMultiBranchPullTest(t)
 			// The fixture has no local feature branch, so its ancestry cannot be checked.
@@ -4784,7 +4866,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			}
 		})
 
-		t.Run("rejects_staged_host_changes", func(t *testing.T) { //nolint:paralleltest // setupPullTest uses t.Setenv.
+		t.Run("rejects_staged_host_changes", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			containerTip := runTestGit(t, ctx, containerDir, "rev-parse", "main")
@@ -4802,6 +4885,7 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			}
 		})
 		t.Run("failed_reset_keeps_previous_sync_point", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, containerDir := setupPullTest(t)
 			containerTip := runTestGit(t, ctx, containerDir, "rev-parse", "main")
@@ -4809,8 +4893,10 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 			writeTestFile(t, filepath.Join(hostDir, "host.txt"), "host\n")
 			runTestGit(t, ctx, hostDir, "add", ".")
 			runTestGit(t, ctx, hostDir, "commit", "-q", "-m", "host")
-			t.Setenv(fakeSSHFailureMatchEnv, "git switch -q -C main")
-			t.Setenv(fakeSSHFailureTextEnv, "ssh: simulated reset failure")
+			ct.env = append(ct.env,
+				fakeSSHFailureMatchEnv+"=git switch -q -C main",
+				fakeSSHFailureTextEnv+"=ssh: simulated reset failure",
+			)
 
 			if _, err := ct.Push(ctx, io.Discard, io.Discard, RepoTarget{}); err == nil {
 				t.Fatal("Push error = nil, want reset failure")
@@ -4822,7 +4908,8 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("sync point = %q, want previous %q", got, previousSync)
 			}
 		})
-		t.Run("uses_fully_qualified_tracking_source", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("uses_fully_qualified_tracking_source", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			ct, hostDir, _ := setupPullTest(t)
 			runTestGit(t, ctx, hostDir, "tag", "main", "origin/main")
@@ -4838,9 +4925,9 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 				t.Fatalf("tracking ref = %q, want host branch tip %q", got, hostTip)
 			}
 		})
-		t.Run("backs_up_extra_branch_before_reset", func(t *testing.T) { //nolint:paralleltest // fakeSSH uses t.Setenv.
+		t.Run("backs_up_extra_branch_before_reset", func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
-			fakeSSH(t)
 			home := t.TempDir()
 			sshConfigDir := filepath.Join(home, ".ssh", "config.d")
 			if err := os.MkdirAll(sshConfigDir, 0o700); err != nil {
@@ -4880,7 +4967,7 @@ func TestContainer(t *testing.T) { //nolint:tparallel // Pull uses fakeSSH with 
 
 			logger := testLogger(t)
 			ct := &Container{
-				Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger)},
+				Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger), env: []string{fakeSSHEnv + "=1"}},
 				Logger: logger,
 				Name:   "md-test",
 				Repos: []Repo{{

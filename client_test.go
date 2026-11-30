@@ -48,6 +48,12 @@ const (
 	fakeSSHFailureStatusEnv = "MD_TEST_FAKE_SSH_FAILURE_STATUS"
 	fakeSSHFailureTextEnv   = "MD_TEST_FAKE_SSH_FAILURE_TEXT"
 	fakeSSHLogEnv           = "MD_TEST_FAKE_SSH_LOG"
+	realSSHEnv              = "MD_TEST_REAL_SSH"
+)
+
+var (
+	testExecutablePath   string
+	sharedFakeDockerPath string
 )
 
 func testRuntime(t testing.TB, name string, logger *slog.Logger, env []string) containers.Runtime {
@@ -56,12 +62,16 @@ func testRuntime(t testing.TB, name string, logger *slog.Logger, env []string) c
 		if err != nil {
 			t.Fatal(err)
 		}
-		name = filepath.Join(t.TempDir(), "docker")
-		if runtime.GOOS == "windows" {
-			name += ".exe"
-		}
-		if err := linkOrCopyExecutable(src, name); err != nil {
-			t.Fatal(err)
+		if src == testExecutablePath && sharedFakeDockerPath != "" {
+			name = sharedFakeDockerPath
+		} else {
+			name = filepath.Join(t.TempDir(), "docker")
+			if runtime.GOOS == "windows" {
+				name += ".exe"
+			}
+			if err := linkOrCopyExecutable(src, name); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	r, err := containers.New(name, logger, env)
@@ -93,36 +103,75 @@ func TestMain(m *testing.M) {
 	if os.Getenv(fakeGitDiffFailureEnv) == "1" && isFakeGitExecutable(os.Args[0]) {
 		os.Exit(runFakeGit(os.Args[1:]))
 	}
-	if os.Getenv(fakeSSHEnv) == "1" && isFakeSSHExecutable(os.Args[0]) {
-		os.Exit(runFakeSSH(os.Args[1:]))
+	if isFakeSSHExecutable(os.Args[0]) {
+		if os.Getenv(fakeSSHEnv) == "1" {
+			os.Exit(runFakeSSH(os.Args[1:]))
+		}
+		os.Exit(runRealSSH(os.Args[1:]))
 	}
 	if os.Getenv(fakeRuntimeEnv) == "1" {
 		os.Exit(runFakeRuntime(os.Args[1:], os.Getenv(fakeRuntimeLogEnv), os.Getenv(fakeRuntimeLocalBaseEnv) == "1", os.Getenv(fakeRuntimeStateEnv), os.Getenv(fakeRuntimeErrorEnv)))
 	}
 
-	dir, err := os.MkdirTemp("", "md-git-config-*")
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	testExecutablePath = exe
+
+	dir, err := os.MkdirTemp("", "md-test-env-*")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	config := filepath.Join(dir, "config")
 	if err := os.WriteFile(config, nil, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	exeSuffix := ""
+	if runtime.GOOS == "windows" {
+		exeSuffix = ".exe"
+	}
+	sshBinDir := filepath.Join(dir, "ssh-bin")
+	runtimeBinDir := filepath.Join(dir, "runtime-bin")
+	for _, sub := range []string{sshBinDir, runtimeBinDir} {
+		if err := os.MkdirAll(sub, 0o750); err != nil {
+			_ = os.RemoveAll(dir)
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	if err := linkOrCopyExecutable(exe, filepath.Join(sshBinDir, "ssh"+exeSuffix)); err != nil {
+		_ = os.RemoveAll(dir)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	sharedFakeDockerPath = filepath.Join(runtimeBinDir, "docker"+exeSuffix)
+	if err := linkOrCopyExecutable(exe, sharedFakeDockerPath); err != nil {
+		_ = os.RemoveAll(dir)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	realSSH, _ := exec.LookPath("ssh")
 	for _, entry := range [][2]string{
 		{"GIT_CONFIG_COUNT", "0"},
 		{"GIT_CONFIG_GLOBAL", config},
 		{"GIT_CONFIG_NOSYSTEM", "1"},
+		{realSSHEnv, realSSH},
+		{"PATH", sshBinDir + string(os.PathListSeparator) + os.Getenv("PATH")},
 	} {
 		if err := os.Setenv(entry[0], entry[1]); err != nil {
+			_ = os.RemoveAll(dir)
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 	}
 
 	exitCode := m.Run()
-	if err := os.RemoveAll(dir); err != nil {
+	if err := removeAllWithRetry(dir); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		if exitCode == 0 {
 			exitCode = 1
@@ -133,12 +182,32 @@ func TestMain(m *testing.M) {
 
 func isFakeGitExecutable(name string) bool {
 	base := filepath.Base(name)
-	return base == "git" || base == "git.exe"
+	return strings.EqualFold(base, "git") || strings.EqualFold(base, "git.exe")
 }
 
 func isFakeSSHExecutable(name string) bool {
 	base := filepath.Base(name)
-	return base == "ssh" || base == "ssh.exe"
+	return strings.EqualFold(base, "ssh") || strings.EqualFold(base, "ssh.exe")
+}
+
+func runRealSSH(args []string) int {
+	realSSH := os.Getenv(realSSHEnv)
+	if realSSH == "" {
+		_, _ = fmt.Fprintln(os.Stderr, "ssh executable not found")
+		return 127
+	}
+	cmd := exec.CommandContext(context.Background(), realSSH, args...) //nolint:gosec // real ssh path captured by TestMain before prepending fake bin dir.
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+			return exitErr.ExitCode()
+		}
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
 }
 
 func TestRuntime(t *testing.T) {
@@ -1432,30 +1501,6 @@ func fakeRuntime(t *testing.T, logPath string, localBase bool) string {
 		t.Fatal(err)
 	}
 	return exe
-}
-
-func fakeSSH(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	t.Cleanup(func() {
-		// Windows can keep a just-executed fake ssh.exe locked briefly.
-		if err := removeAllWithRetry(dir); err != nil {
-			t.Errorf("removing fake SSH dir %q: %v", dir, err)
-		}
-	})
-	name := "ssh"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	fakePath := filepath.Join(dir, name)
-	if err := linkOrCopyExecutable(exe, fakePath); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv(fakeSSHEnv, "1")
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 func removeAllWithRetry(path string) error {
