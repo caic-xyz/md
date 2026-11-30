@@ -28,24 +28,9 @@ A file to [guide coding agents](https://agents.md/).
 
 ## Release notes and live documentation
 
-The default branch of the sibling `docs.caic.xyz` repo deploys immediately. This product owns `md/` there.
-When changing user-visible behavior or a host contract, update [RELEASE_NOTES.md](RELEASE_NOTES.md)
-in the same change. Write the outcome for someone upgrading, including any action they need to take.
-Under `## Documentation updates`, name the guide page and record the edits and assets it needs.
-Corrections for released behavior can go straight to the site.
-
-Choose the version and run `go tool release preview vX.Y.Z` to review the selected commit,
-public notes, and expected downloads. Push any corrections and preview again. Run
-`go tool release start vX.Y.Z --commit <previewed-sha>` to release that commit.
-Omit `--commit` to select the upstream default branch tip at dispatch time.
-
-The [release workflow](.github/workflows/release-start.yml) builds the CLI archives
-from a child that clears the pending notes and tags that child. If the branch moves
-before the cleanup push, preview the new tip and start again. If publication fails
-after the push, rerun the failed job in the same Actions run to reuse the staged
-archives.
-After publication, recover the guide checklist with
-`git show 'vX.Y.Z^:RELEASE_NOTES.md'` and merge the queued guide edits.
+When changing user-visible behavior or a host contract, record the outcome and any upgrade steps
+in [RELEASE_NOTES.md](RELEASE_NOTES.md) in the same change. Edits to `docs.caic.xyz/md/` go live
+immediately, so queue guide edits for unreleased behavior by page under `## Documentation updates`.
 
 ## Git Hooks
 

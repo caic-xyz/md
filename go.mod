@@ -146,7 +146,7 @@ require (
 	github.com/maratori/testableexamples v1.0.1 // indirect
 	github.com/maratori/testpackage v1.1.2 // indirect
 	github.com/maruel/httpjson v0.5.3 // indirect
-	github.com/maruel/release v0.1.3 // indirect
+	github.com/maruel/release v0.1.4 // indirect
 	github.com/matoous/godox v1.1.0 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.22 // indirect
