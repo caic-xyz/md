@@ -43,18 +43,14 @@ func (b *base) Executable() string {
 
 // Run executes a runtime command and returns trimmed stdout.
 func (b *base) Run(ctx context.Context, dir string, args ...string) (string, error) {
-	cmdArgs := append([]string{b.executable}, args...)
-	// Command arguments are redacted before logging.
-	// codeql[go/clear-text-logging]
-	b.logger.Log(ctx, slog.LevelDebug, "exec", "cmd", RedactCommandArgsForLog(cmdArgs))
-	cmd := exec.CommandContext(ctx, b.executable, args...) //nolint:gosec // args are from trusted callers.
+	cmd := b.command(ctx, args...)
 	cmd.Dir = dir
-	cmd.Env = b.commandEnv("LANG=C")
+
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		if diagnostic := strings.TrimSpace(redactCommandOutput(cmdArgs, stderr.String())); diagnostic != "" {
+		if diagnostic := strings.TrimSpace(redactCommandOutput(cmd.Args, stderr.String())); diagnostic != "" {
 			err = fmt.Errorf("%w: %s", err, diagnostic)
 		}
 	}
@@ -381,28 +377,51 @@ func matchingOSArch(platform, fallbackOS string) (osName, architecture string, o
 	return osName, architecture, true
 }
 
-func (b *base) inspectLayers(ctx context.Context, args []string) ([]writableLayer, error) {
+func (b *base) inspectLayers(ctx context.Context, args []string) (writableLayers, error) {
 	out, err := b.Run(ctx, "", args...)
 	if err != nil {
 		err = fmt.Errorf("%s container inspect: %w", b.name, err)
 	}
-	var layers []writableLayer
+	var layers writableLayers
 	for line := range strings.Lines(out) {
-		parts := strings.SplitN(strings.TrimSpace(line), "\t", 3)
 		var layer writableLayer
-		var driver layerDriverJSON
-		if len(parts) != 3 || json.Unmarshal([]byte(parts[0]), &layer.ID) != nil ||
-			json.Unmarshal([]byte(parts[1]), &layer.Name) != nil || json.Unmarshal([]byte(parts[2]), &driver) != nil ||
-			layer.ID == "" || layer.Name == "" {
+		if json.Unmarshal([]byte(line), &layer) != nil || layer.ID == "" || layer.Name == "" {
 			err = errors.Join(err, fmt.Errorf("%s container inspect returned invalid layer metadata", b.name))
 			continue
-		}
-		if driver.Name == "overlay" || driver.Name == "overlay2" {
-			layer.UpperDir = driver.Data["UpperDir"]
 		}
 		layers = append(layers, layer)
 	}
 	return layers, err
+}
+
+// fillDiskUsage requests runtime sizes only for containers the host could not measure.
+func (b *base) fillDiskUsage(ctx context.Context, names []string, sizes map[string]int64, inspect func(context.Context, []string) (writableLayers, error)) error {
+	var missing []string
+	for _, name := range names {
+		if _, ok := sizes[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	layers, err := inspect(ctx, missing)
+	layers.addSizes(missing, sizes, func(layer *writableLayer) (int64, bool) {
+		if layer.Size != nil && *layer.Size >= 0 {
+			return *layer.Size, true
+		}
+		return 0, false
+	})
+	var missingErrs []error
+	for _, name := range missing {
+		if _, ok := sizes[name]; !ok {
+			missingErrs = append(missingErrs, fmt.Errorf("%s writable layer size unavailable for %q", b.name, name))
+		}
+	}
+	if len(missingErrs) == 0 {
+		return nil
+	}
+	return errors.Join(err, ctx.Err(), errors.Join(missingErrs...))
 }
 
 // resourceStats returns a one-shot resource sample from the engine.

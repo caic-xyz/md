@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,6 +70,9 @@ func countLayerFiles(sc *bufio.Scanner) (int64, bool) {
 				seen = make(map[string]struct{})
 			}
 			seen[id] = struct{}{}
+		}
+		if n > math.MaxInt64-size {
+			return 0, false
 		}
 		size += n
 	}

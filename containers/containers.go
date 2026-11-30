@@ -365,9 +365,9 @@ type Runtime interface {
 
 	// Stats returns current resource usage for name.
 	Stats(ctx context.Context, name string) (*Stats, error)
-	// DiskUsage returns the writable container layer size in bytes.
+	// DiskUsage returns the writable container layer size in bytes, or -1 and an error when unavailable.
 	DiskUsage(ctx context.Context, name string) (int64, error)
-	// DiskUsageBatch returns available writable-layer sizes for the requested containers.
+	// DiskUsageBatch returns available writable-layer sizes alongside errors for unmeasured containers.
 	DiskUsageBatch(ctx context.Context, names []string) (map[string]int64, error)
 	// StatsBatch returns available resource samples with disk usage, alongside
 	// collection errors. Containers without resource samples are omitted.

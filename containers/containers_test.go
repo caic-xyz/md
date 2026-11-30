@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -38,21 +39,31 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("MD_TEST_BATCH") != "" {
 		var output, failure string
-		switch strings.Join(os.Args[1:], " ") {
-		case "stats --no-stream --no-trunc --format {{json .}} task other":
+		args := strings.Join(os.Args[1:], " ")
+		switch {
+		case args == "stats --no-stream --no-trunc --format {{json .}} task other":
 			output, failure = os.Getenv("MD_TEST_BATCH_STATS"), os.Getenv("MD_TEST_BATCH_STATS_ERROR")
-		case "context inspect --format {{.Endpoints.docker.Host}}":
+		case args == "context inspect --format {{.Name}}\t{{.Endpoints.docker.Host}}":
 			output, failure = os.Getenv("MD_TEST_BATCH_ENDPOINT"), os.Getenv("MD_TEST_BATCH_ENDPOINT_ERROR")
 			if output == "" {
-				output = "unix:///var/run/docker.sock"
+				output = "default\tunix:///var/run/docker.sock"
 			}
-		case "container inspect --format {{json .Id}}\t{{json .Name}}\t{{json .GraphDriver}} -- task other",
-			"container inspect --format {{json .Id}}\t{{json .Name}}\t{{json .GraphDriver}} -- id-ot",
-			"container inspect --format {{json .ID}}\t{{json .Name}}\t{{json .GraphDriver}} -- id-ot",
-			"container inspect --format {{json .ID}}\t{{json .Name}}\t{{json .GraphDriver}} -- task other":
+		case strings.HasPrefix(args, `container inspect --format {"Id":{{json .Id}},"Name":{{json .Name}},"GraphDriver":{{json .GraphDriver}}} -- `),
+			strings.HasPrefix(args, `container inspect --format {"Id":{{json .ID}},"Name":{{json .Name}},"GraphDriver":{{json .GraphDriver}}} -- `):
 			output, failure = os.Getenv("MD_TEST_BATCH_INSPECT"), os.Getenv("MD_TEST_BATCH_INSPECT_ERROR")
-		case "--remote=false container inspect --format {{json .ID}}\t{{json .Name}}\t{{json .GraphDriver}} -- id-other":
+		case args == `--remote=false container inspect --format {"Id":{{json .ID}},"Name":{{json .Name}},"GraphDriver":{{json .GraphDriver}}} -- id-other`:
 			output = os.Getenv("MD_TEST_BATCH_LAYER")
+		case strings.HasPrefix(args, `container inspect --size --format {"Id":{{json .Id}},"Name":{{json .Name}},"SizeRw":{{json .SizeRw}}} -- `),
+			strings.HasPrefix(args, `container inspect --size --format {"Id":{{json .ID}},"Name":{{json .Name}},"SizeRw":{{json .SizeRw}}} -- `):
+			output, failure = os.Getenv("MD_TEST_BATCH_SIZE"), os.Getenv("MD_TEST_BATCH_SIZE_ERROR")
+			names := strings.Join(os.Args[7:], " ")
+			if want := os.Getenv("MD_TEST_BATCH_SIZE_NAMES"); want != "" && want != names {
+				_, _ = fmt.Fprintf(os.Stderr, "size inspect names = %q, want %q\n", names, want)
+				os.Exit(2)
+			}
+			if os.Getenv("MD_TEST_BATCH_SIZE_ABORT") != "" && names != "other" {
+				output, failure = "", "1"
+			}
 		default:
 			if len(os.Args) > 4 && slices.Equal(os.Args[1:4], []string{"--remote=false", "unshare", "find"}) {
 				cmd := exec.CommandContext(context.Background(), "find", os.Args[4:]...) //nolint:gosec // Executes the test fixture arguments.
@@ -150,7 +161,7 @@ func TestBase(t *testing.T) {
 					unavailable = `{"Name":"task","CPUPerc":"--"}`
 				}
 				path := filepath.Join(t.TempDir(), "diff")
-				var wantDisk int64 = -1
+				var wantDisk int64 = 58
 				if goruntime.GOOS == "linux" {
 					wantDisk = 42
 					if err := os.Mkdir(path, 0o700); err != nil {
@@ -166,7 +177,13 @@ func TestBase(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				layer := fmt.Sprintf(`%q%s%q%s{"Name":"overlay","Data":{"UpperDir":%q}}`, "id-other", "\t", "/other", "\t", path)
+				layer := fmt.Sprintf(`{"Id":"id-other","Name":"/other","GraphDriver":{"Name":"overlay","Data":{"UpperDir":%q}}}`, path)
+				const taskSize = `{"Id":"id-task","Name":"task","SizeRw":0}`
+				const otherSize = `{"Id":"id-other","Name":"/other","SizeRw":58}`
+				sizes, sizeNames := taskSize, "task"
+				if goruntime.GOOS != "linux" {
+					sizes, sizeNames = taskSize+"\n"+otherSize, "task other"
+				}
 				newRuntime := func(env []string) Runtime {
 					if runtime == "docker" {
 						d := newDocker(exe, nil, env)
@@ -177,42 +194,109 @@ func TestBase(t *testing.T) {
 					p.name = runtime
 					return p
 				}
-				run := func(t *testing.T, stats, inspect, statsFailure, inspectFailure string) (map[string]*Stats, error) {
-					env := []string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_STATS=" + stats, "MD_TEST_BATCH_INSPECT=" + inspect,
-						"MD_TEST_BATCH_LAYER=" + layer, "MD_TEST_BATCH_STATS_ERROR=" + statsFailure, "MD_TEST_BATCH_INSPECT_ERROR=" + inspectFailure}
-					return newRuntime(env).StatsBatch(t.Context(), []string{"task", "other"})
+				run := func(t *testing.T, stats, inspect string, extra ...string) (map[string]*Stats, error) {
+					env := make([]string, 0, 6+len(extra))
+					env = append(env, "MD_TEST_BATCH=1", "MD_TEST_BATCH_STATS="+stats, "MD_TEST_BATCH_INSPECT="+inspect,
+						"MD_TEST_BATCH_LAYER="+layer, "MD_TEST_BATCH_SIZE="+sizes, "MD_TEST_BATCH_SIZE_NAMES="+sizeNames)
+					return newRuntime(append(env, extra...)).StatsBatch(t.Context(), []string{"task", "other"})
 				}
 				t.Run("single_disk_usage", func(t *testing.T) {
 					t.Parallel()
-					r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_INSPECT=" + layer, "MD_TEST_BATCH_LAYER=" + layer})
+					env := []string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_INSPECT=" + layer, "MD_TEST_BATCH_LAYER=" + layer}
+					if goruntime.GOOS != "linux" {
+						env = append(env, "MD_TEST_BATCH_SIZE="+otherSize)
+					}
+					r := newRuntime(env)
 					if sz, err := r.DiskUsage(t.Context(), "id-ot"); sz != wantDisk || err != nil {
 						t.Fatalf("size = %d, error = %v, want %d", sz, err, wantDisk)
 					}
 				})
 				t.Run("remote_disk_usage", func(t *testing.T) {
 					t.Parallel()
-					r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_ENDPOINT=ssh://remote", "MD_TEST_BATCH_INSPECT=" + layer})
-					if sz, err := r.DiskUsage(t.Context(), "id-ot"); sz != -1 || err != nil {
-						t.Fatalf("size = %d, error = %v, want unavailable", sz, err)
+					r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_ENDPOINT=remote\tssh://remote", "MD_TEST_BATCH_INSPECT=" + layer,
+						"MD_TEST_BATCH_SIZE=" + otherSize, "MD_TEST_BATCH_SIZE_NAMES=id-ot"})
+					if sz, err := r.DiskUsage(t.Context(), "id-ot"); sz != 58 || err != nil {
+						t.Fatalf("size = %d, error = %v, want runtime size 58", sz, err)
 					}
 				})
 				t.Run("unsupported_layer", func(t *testing.T) {
 					t.Parallel()
-					layer := strings.Replace(layer, path, filepath.Join(filepath.Dir(path), "lower"), 1)
-					r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_INSPECT=" + layer, "MD_TEST_BATCH_LAYER=" + layer})
-					if sz, err := r.DiskUsage(t.Context(), "id-ot"); sz != -1 || err != nil {
-						t.Fatalf("size = %d, error = %v, want unavailable", sz, err)
+					layer := strings.Replace(layer, strconv.Quote(path), strconv.Quote(filepath.Join(filepath.Dir(path), "fs")), 1)
+					r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_INSPECT=" + layer, "MD_TEST_BATCH_LAYER=" + layer, "MD_TEST_BATCH_SIZE=" + otherSize})
+					if sz, err := r.DiskUsage(t.Context(), "id-ot"); sz != 58 || err != nil {
+						t.Fatalf("size = %d, error = %v, want runtime size 58", sz, err)
+					}
+				})
+				t.Run("unreadable_layer", func(t *testing.T) {
+					t.Parallel()
+					layer := strings.Replace(layer, strconv.Quote(path), strconv.Quote(filepath.Join(t.TempDir(), "diff")), 1)
+					r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_INSPECT=" + layer, "MD_TEST_BATCH_LAYER=" + layer, "MD_TEST_BATCH_SIZE=" + otherSize})
+					if sz, err := r.DiskUsage(t.Context(), "id-ot"); sz != 58 || err != nil {
+						t.Fatalf("size = %d, error = %v, want runtime size 58", sz, err)
 					}
 				})
 				if runtime == "docker" && goruntime.GOOS == "linux" {
+					t.Run("desktop_disk_usage", func(t *testing.T) {
+						t.Parallel()
+						r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_ENDPOINT=desktop-linux\tunix:///docker.sock",
+							"MD_TEST_BATCH_INSPECT=" + layer, "MD_TEST_BATCH_SIZE=" + otherSize})
+						if sz, err := r.DiskUsage(t.Context(), "id-ot"); sz != 58 || err != nil {
+							t.Fatalf("size = %d, error = %v, want runtime size 58", sz, err)
+						}
+					})
 					t.Run("context_error", func(t *testing.T) {
 						t.Parallel()
-						r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_ENDPOINT_ERROR=1"})
-						if sz, err := r.DiskUsage(t.Context(), "id-ot"); sz != -1 || err == nil {
-							t.Fatalf("size = %d, error = %v, want unavailable with an error", sz, err)
+						r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_ENDPOINT_ERROR=1", "MD_TEST_BATCH_SIZE=" + otherSize})
+						if sz, err := r.DiskUsage(t.Context(), "id-ot"); sz != 58 || err != nil {
+							t.Fatalf("size = %d, error = %v, want runtime size 58", sz, err)
+						}
+					})
+					if os.Geteuid() != 0 {
+						t.Run("permission_denied", func(t *testing.T) {
+							t.Parallel()
+							dir := filepath.Join(t.TempDir(), "diff")
+							if err := os.Mkdir(dir, 0o000); err != nil {
+								t.Fatal(err)
+							}
+							layer := strings.Replace(layer, strconv.Quote(path), strconv.Quote(dir), 1)
+							r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_INSPECT=" + layer, "MD_TEST_BATCH_SIZE=" + otherSize})
+							if sz, err := r.DiskUsage(t.Context(), "id-ot"); sz != 58 || err != nil {
+								t.Fatalf("size = %d, error = %v, want runtime size 58", sz, err)
+							}
+						})
+					}
+				}
+				if runtime == "podman" {
+					t.Run("batch_abort", func(t *testing.T) {
+						t.Parallel()
+						r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_SIZE_ABORT=1", "MD_TEST_BATCH_SIZE=" + otherSize})
+						got, err := r.DiskUsageBatch(t.Context(), []string{"task", "other"})
+						if err == nil || !strings.Contains(err.Error(), `writable layer size unavailable for "task"`) {
+							t.Fatalf("error = %v, want task measurement failure", err)
+						}
+						if len(got) != 1 || got["other"] != 58 {
+							t.Fatalf("sizes = %v, want other=58", got)
 						}
 					})
 				}
+				t.Run("invalid_sizes", func(t *testing.T) {
+					t.Parallel()
+					r := newRuntime([]string{"MD_TEST_BATCH=1", "MD_TEST_BATCH_SIZE=" + taskSize + "\n" +
+						`{"Id":"id-other","Name":"other","SizeRw":-1}` + "\n" +
+						`{"Id":"id-extra","Name":"extra","SizeRw":null}`, "MD_TEST_BATCH_SIZE_ERROR=1"})
+					got, err := r.DiskUsageBatch(t.Context(), []string{"task", "other", "extra", "missing"})
+					if err == nil {
+						t.Fatal("missing sizes were hidden")
+					}
+					for _, name := range []string{"other", "extra", "missing"} {
+						if !strings.Contains(err.Error(), strconv.Quote(name)) {
+							t.Errorf("error = %v, want %q", err, name)
+						}
+					}
+					if sz, ok := got["task"]; len(got) != 1 || !ok || sz != 0 {
+						t.Fatalf("sizes = %v, want task=0", got)
+					}
+				})
 				t.Run("valid", func(t *testing.T) {
 					t.Parallel()
 					for _, tc := range []struct {
@@ -221,12 +305,11 @@ func TestBase(t *testing.T) {
 						disk                 int64
 					}{
 						{name: "healthy", stats: other, inspect: layer, count: 1, disk: wantDisk},
-						{name: "missing_disk", stats: other, inspect: `"id-task"	"/task"	null`, count: 1, disk: -1},
 						{name: "no_samples", inspect: layer},
 					} {
 						t.Run(tc.name, func(t *testing.T) {
 							t.Parallel()
-							got, err := run(t, tc.stats, tc.inspect, "", "")
+							got, err := run(t, tc.stats, tc.inspect)
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -242,21 +325,22 @@ func TestBase(t *testing.T) {
 				t.Run("error", func(t *testing.T) {
 					t.Parallel()
 					for _, tc := range []struct {
-						name, stats, inspect, statsFailure, inspectFailure, errorText string
-						disk                                                          int64
+						name, stats, inspect, errorText string
+						disk                            int64
+						env                             []string
 					}{
 						{name: "unavailable", stats: unavailable + "\n" + other, inspect: layer, errorText: runtime + " stats: container stats unavailable", disk: wantDisk},
 						{name: "malformed_stats", stats: "{bad}\n" + other, inspect: layer, errorText: runtime + " stats:", disk: wantDisk},
-						{name: "stats_command", stats: other, statsFailure: "1", inspect: layer, errorText: runtime + " stats:", disk: wantDisk},
-						{name: "inspect_command", stats: other, inspectFailure: "1", errorText: runtime + " container inspect", disk: -1},
-						{name: "malformed_inspect", stats: other, inspect: "bad\n" + layer, errorText: runtime + " container inspect", disk: wantDisk},
+						{name: "stats_command", stats: other, inspect: layer, errorText: runtime + " stats:", disk: wantDisk,
+							env: []string{"MD_TEST_BATCH_STATS_ERROR=1"}},
+						{name: "inspect_command", stats: other, errorText: runtime + " container inspect", disk: -1,
+							env: []string{"MD_TEST_BATCH_SIZE_NAMES=task other", "MD_TEST_BATCH_SIZE=" + taskSize, "MD_TEST_BATCH_SIZE_ERROR=1"}},
+						{name: "partial_disk", stats: other, inspect: layer, errorText: `writable layer size unavailable for "task"`, disk: wantDisk,
+							env: []string{"MD_TEST_BATCH_SIZE=" + otherSize}},
 					} {
 						t.Run(tc.name, func(t *testing.T) {
 							t.Parallel()
-							if goruntime.GOOS != "linux" && (tc.inspectFailure != "" || tc.name == "malformed_inspect") {
-								t.Skip("engine inspect runs only for Linux layer measurement")
-							}
-							got, err := run(t, tc.stats, tc.inspect, tc.statsFailure, tc.inspectFailure)
+							got, err := run(t, tc.stats, tc.inspect, tc.env...)
 							if err == nil || !strings.Contains(err.Error(), tc.errorText) {
 								t.Fatalf("error = %v, want %s", err, tc.errorText)
 							}

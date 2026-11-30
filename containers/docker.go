@@ -95,20 +95,22 @@ func (d *docker) DiskUsage(ctx context.Context, name string) (int64, error) {
 	return diskUsage(ctx, d, name)
 }
 
-// DiskUsageBatch measures writable overlay layers accessible from the Linux host.
+// DiskUsageBatch returns writable-layer sizes alongside any measurement errors.
 func (d *docker) DiskUsageBatch(ctx context.Context, names []string) (map[string]int64, error) {
-	if runtime.GOOS != "linux" || len(names) == 0 {
-		return map[string]int64{}, nil
+	var layers writableLayers
+	if runtime.GOOS == "linux" && len(names) != 0 {
+		out, err := d.Run(ctx, "", "context", "inspect", "--format", "{{.Name}}\t{{.Endpoints.docker.Host}}")
+		name, endpoint, _ := strings.Cut(out, "\t")
+		// Docker Desktop uses a Unix socket, but its overlay paths are inside
+		// the desktop-linux VM and cannot identify the client's local layers.
+		if err == nil && name != "desktop-linux" && strings.HasPrefix(endpoint, "unix:///") {
+			layers, _ = d.inspectLayers(ctx, layerInspectArgs("Id", names, false))
+		}
 	}
-	endpoint, err := d.Run(ctx, "", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
-	if err != nil {
-		return nil, fmt.Errorf("docker context: %w", err)
-	}
-	if !strings.HasPrefix(endpoint, "unix:///") {
-		return map[string]int64{}, nil
-	}
-	layers, err := d.inspectLayers(ctx, layerInspectArgs("Id", names))
-	return collectLayers(ctx, layers, names, localFind, err)
+	sizes := layers.measureHost(ctx, names, localFind)
+	return sizes, d.fillDiskUsage(ctx, names, sizes, func(ctx context.Context, names []string) (writableLayers, error) {
+		return d.inspectLayers(ctx, layerInspectArgs("Id", names, true))
+	})
 }
 
 type dockerInfoJSON struct {

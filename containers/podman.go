@@ -96,38 +96,59 @@ func (p *podman) DiskUsage(ctx context.Context, name string) (int64, error) {
 	return diskUsage(ctx, p, name)
 }
 
-// DiskUsageBatch measures writable overlay layers belonging to the local Podman store.
+// DiskUsageBatch returns writable-layer sizes alongside any measurement errors.
 func (p *podman) DiskUsageBatch(ctx context.Context, names []string) (map[string]int64, error) {
-	if runtime.GOOS != "linux" || len(names) == 0 {
-		return map[string]int64{}, nil
+	var layers writableLayers
+	if runtime.GOOS == "linux" && len(names) != 0 {
+		layers = p.localLayers(ctx, names)
 	}
-	layers, err := p.inspectLayers(ctx, layerInspectArgs("ID", names))
-	if len(layers) == 0 {
-		return map[string]int64{}, err
-	}
-
-	// The selected API can be remote, including through a Unix socket.
-	// Measure only IDs found in the local store used by unshare.
-	ids := make([]string, 0, len(layers))
-	for _, layer := range layers {
-		ids = append(ids, layer.ID)
-	}
-	local, _ := p.inspectLayers(ctx, append([]string{"--remote=false"}, layerInspectArgs("ID", ids)...))
-	paths := make(map[string]string, len(local))
-	for _, layer := range local {
-		paths[layer.ID] = layer.UpperDir
-	}
-	for i := range layers {
-		layers[i].UpperDir = paths[layers[i].ID]
-	}
-
 	find := localFind
 	if os.Geteuid() != 0 {
 		find = func(ctx context.Context, args ...string) *exec.Cmd {
 			return p.command(ctx, append([]string{"--remote=false", "unshare", "find"}, args...)...)
 		}
 	}
-	return collectLayers(ctx, layers, names, find, err)
+	sizes := layers.measureHost(ctx, names, find)
+	return sizes, p.fillDiskUsage(ctx, names, sizes, p.inspectLayerSizes)
+}
+
+func (p *podman) localLayers(ctx context.Context, names []string) writableLayers {
+	layers, _ := p.inspectLayers(ctx, layerInspectArgs("ID", names, false))
+	// The selected API can be remote, including through a Unix socket.
+	// Measure only IDs found in the local store used by unshare.
+	ids := make([]string, 0, len(layers))
+	for _, layer := range layers {
+		if layer.upperDir() != "" {
+			ids = append(ids, layer.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	local, _ := p.inspectLayers(ctx, append([]string{"--remote=false"}, layerInspectArgs("ID", ids, false)...))
+	drivers := make(map[string]layerDriverJSON, len(local))
+	for _, layer := range local {
+		drivers[layer.ID] = layer.Driver
+	}
+	for i := range layers {
+		layers[i].Driver = drivers[layers[i].ID]
+	}
+	return layers
+}
+
+func (p *podman) inspectLayerSizes(ctx context.Context, names []string) (writableLayers, error) {
+	layers, err := p.inspectLayers(ctx, layerInspectArgs("ID", names, true))
+	if len(layers) != 0 || err == nil || len(names) == 1 {
+		return layers, err
+	}
+	// Podman can discard every report on a per-container error. Retry
+	// separately to recover healthy sizes within the same polling context.
+	for _, name := range names {
+		one, oneErr := p.inspectLayers(ctx, layerInspectArgs("ID", []string{name}, true))
+		layers = append(layers, one...)
+		err = errors.Join(err, oneErr)
+	}
+	return layers, err
 }
 
 type podmanInfoJSON struct {
