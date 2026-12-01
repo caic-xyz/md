@@ -17,13 +17,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // newDocker returns a Docker runtime wrapper.
 func newDocker(executable string, logger *slog.Logger, env []string) *docker {
-	if executable == "" {
-		executable = "docker"
-	}
 	return &docker{base: newBase(executable, logger, env, parseDockerStats)}
 }
 
@@ -111,6 +109,28 @@ func (d *docker) DiskUsageBatch(ctx context.Context, names []string) (map[string
 	return sizes, d.fillDiskUsage(ctx, names, sizes, func(ctx context.Context, names []string) (writableLayers, error) {
 		return d.inspectLayers(ctx, layerInspectArgs("Id", names, true))
 	})
+}
+
+func (d *docker) checkBuildx(ctx context.Context) error {
+	for _, kv := range slices.Backward(d.commandEnv()) {
+		key, setting, _ := strings.Cut(kv, "=")
+		if key != "DOCKER_BUILDKIT" && (runtime.GOOS != "windows" || !strings.EqualFold(key, "DOCKER_BUILDKIT")) {
+			continue
+		}
+		if enabled, err := strconv.ParseBool(setting); setting != "" && (err != nil || !enabled) {
+			return errors.New("unset DOCKER_BUILDKIT or set it to 1 to enable Docker")
+		}
+		break
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := d.Run(ctx, "", "buildx", "version"); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("checking Docker Buildx: %w", ctx.Err())
+		}
+		return fmt.Errorf("cannot run docker buildx version. Install the Docker Buildx plugin and verify that it runs: %w", err)
+	}
+	return nil
 }
 
 type dockerInfoJSON struct {

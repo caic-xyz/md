@@ -22,9 +22,6 @@ import (
 
 // newPodman returns a Podman runtime wrapper.
 func newPodman(executable string, logger *slog.Logger, env []string) *podman {
-	if executable == "" {
-		executable = "podman"
-	}
 	return &podman{base: newBase(executable, logger, env, parsePodmanStats)}
 }
 

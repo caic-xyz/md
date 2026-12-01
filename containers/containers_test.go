@@ -120,9 +120,9 @@ func TestRuntime(t *testing.T) {
 				t.Parallel()
 				makeRuntime := func(env []string) Runtime {
 					if tc.name == "podman" {
-						return newPodman(exe, nil, env)
+						return newPodman(exe, slog.Default(), env)
 					}
-					return newDocker(exe, nil, env)
+					return newDocker(exe, slog.Default(), env)
 				}
 				t.Run("valid", func(t *testing.T) {
 					t.Parallel()
@@ -184,15 +184,12 @@ func TestBase(t *testing.T) {
 				if goruntime.GOOS != "linux" {
 					sizes, sizeNames = taskSize+"\n"+otherSize, "task other"
 				}
+				runtimeExe := namedTestExecutable(t, exe, runtime)
 				newRuntime := func(env []string) Runtime {
 					if runtime == "docker" {
-						d := newDocker(exe, nil, env)
-						d.name = runtime
-						return d
+						return newDocker(runtimeExe, slog.Default(), env)
 					}
-					p := newPodman(exe, nil, env)
-					p.name = runtime
-					return p
+					return newPodman(runtimeExe, slog.Default(), env)
 				}
 				run := func(t *testing.T, stats, inspect string, extra ...string) (map[string]*Stats, error) {
 					env := make([]string, 0, 6+len(extra))
@@ -386,9 +383,9 @@ func TestBase(t *testing.T) {
 			var r Runtime
 			env := []string{"MD_TEST_STATS_JSON=" + strings.Join(lines, "\n")}
 			if runtime == "podman" {
-				r = newPodman(exe, nil, env)
+				r = newPodman(exe, slog.Default(), env)
 			} else {
-				r = newDocker(exe, nil, env)
+				r = newDocker(exe, slog.Default(), env)
 			}
 			seq, err := r.WatchStats(t.Context(), []string{"task", "other"})
 			if err != nil {
@@ -471,9 +468,9 @@ func TestInfo(t *testing.T) {
 			var r Runtime
 			switch tc.runtime {
 			case "docker":
-				r = newDocker(exe, nil, env)
+				r = newDocker(exe, slog.Default(), env)
 			case "podman":
-				r = newPodman(exe, nil, env)
+				r = newPodman(exe, slog.Default(), env)
 			}
 			got, err := r.Info(t.Context())
 			if tc.err != "" {
@@ -521,7 +518,7 @@ func TestBaseRun(t *testing.T) {
 		t.Fatalf("Run log did not redact sensitive arguments: %s", log.String())
 	}
 
-	runtime = newDocker(executable, nil, []string{fakeBaseRunEnv + "=error"})
+	runtime = newDocker(executable, slog.Default(), []string{fakeBaseRunEnv + "=error"})
 	_, err = runtime.Run(t.Context(), "", "-test.run=^TestBaseRun$")
 	if err == nil || !strings.Contains(err.Error(), "exit status 23") || !strings.Contains(err.Error(), "runtime unavailable") {
 		t.Fatalf("Run error = %v, want exit status and trimmed stderr", err)
@@ -530,49 +527,104 @@ func TestBaseRun(t *testing.T) {
 		t.Fatalf("Run error = %v, want wrapped exit status 23", err)
 	}
 
-	runtime = newDocker(executable, nil, []string{fakeBaseRunEnv + "=echo-error"})
+	runtime = newDocker(executable, slog.Default(), []string{fakeBaseRunEnv + "=echo-error"})
 	_, err = runtime.Run(t.Context(), "", "-test.run=^TestBaseRun$", "--", "--password", "runtime-secret", "--env", "API_TOKEN=assignment-secret")
 	if err == nil || strings.Contains(err.Error(), "runtime-secret") || strings.Contains(err.Error(), "assignment-secret") || !strings.Contains(err.Error(), "<redacted>") {
 		t.Fatalf("Run error leaked sensitive arguments: %v", err)
 	}
 }
 
-func TestNew(t *testing.T) {
+func TestRuntimeName(t *testing.T) {
+	t.Parallel()
+	t.Run("Set", func(t *testing.T) {
+		t.Parallel()
+		t.Run("valid", func(t *testing.T) {
+			t.Parallel()
+			for _, want := range []RuntimeName{RuntimeAuto, RuntimeDocker, RuntimePodman} {
+				var got RuntimeName
+				if err := got.Set(want.String()); err != nil {
+					t.Fatalf("Set(%q): %v", want, err)
+				}
+				if got != want {
+					t.Fatalf("Set(%q) = %q, want %q", want, got, want)
+				}
+			}
+		})
+		t.Run("error", func(t *testing.T) {
+			t.Parallel()
+			got := RuntimeDocker
+			if err := got.Set("invalid"); err == nil || !strings.Contains(err.Error(), "invalid runtime") {
+				t.Fatalf("Set(invalid) error = %v, want invalid runtime", err)
+			}
+			if got != RuntimeDocker {
+				t.Fatalf("runtime changed to %q after invalid Set", got)
+			}
+		})
+	})
+	t.Run("Valid", func(t *testing.T) {
+		t.Parallel()
+		t.Run("valid", func(t *testing.T) {
+			t.Parallel()
+			for _, rt := range []RuntimeName{RuntimeAuto, RuntimeDocker, RuntimePodman} {
+				if !rt.Valid() {
+					t.Errorf("%q.Valid() = false, want true", rt)
+				}
+			}
+		})
+		t.Run("error", func(t *testing.T) {
+			t.Parallel()
+			invalid := RuntimeName("invalid")
+			if invalid.Valid() {
+				t.Error("invalid.Valid() = true, want false")
+			}
+		})
+	})
+}
+
+// namedTestExecutable reuses the test binary under a runtime CLI name.
+func namedTestExecutable(t *testing.T, exe, name string) string {
+	if goruntime.GOOS == "windows" {
+		name += ".exe"
+	}
+	dst := filepath.Join(t.TempDir(), name)
+	if goruntime.GOOS != "windows" {
+		if err := os.Link(exe, dst); err == nil {
+			return dst
+		}
+	}
+	data, err := os.ReadFile(exe) //nolint:gosec // exe is the running test binary.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, data, 0o700); err != nil { //nolint:gosec // The private fake CLI must be executable.
+		t.Fatal(err)
+	}
+	return dst
+}
+
+func TestDiscover(t *testing.T) {
 	t.Parallel()
 	t.Run("error", func(t *testing.T) {
 		t.Parallel()
-		for _, executable := range []string{"", "nerdctl", filepath.Join(t.TempDir(), "custom.exe")} {
-			r, err := New(executable, nil, nil)
-			if r != nil || err == nil || !strings.Contains(err.Error(), "unsupported container runtime") {
-				t.Fatalf("New(%q) = %v, %v; want nil and unsupported runtime error", executable, r, err)
-			}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
-	t.Run("valid", func(t *testing.T) {
-		t.Parallel()
-		tests := []struct {
-			name     string
-			file     string
-			wantName string
+		for _, tc := range []struct {
+			opts DiscoverOptions
+			want string
 		}{
-			{name: "docker_path", file: "docker", wantName: "docker"},
-			{name: "podman_exe_path", file: "podman.exe", wantName: "podman"},
-		}
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				t.Parallel()
-				executable := filepath.Join(t.TempDir(), tt.file)
-				r, err := New(executable, nil, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if r.Name() != tt.wantName {
-					t.Errorf("Name() = %q, want %q", r.Name(), tt.wantName)
-				}
-				if r.Executable() != executable {
-					t.Errorf("Executable() = %q, want %q", r.Executable(), executable)
-				}
-			})
+			{DiscoverOptions{Name: "nerdctl"}, "unsupported container runtime"},
+			{DiscoverOptions{Executable: "docker"}, "requires an explicit runtime name"},
+			{DiscoverOptions{Name: RuntimeDocker, Executable: exe}, "must match docker"},
+			{DiscoverOptions{
+				Name: RuntimeDocker, Executable: namedTestExecutable(t, exe, "docker"), Env: []string{"DOCKER_BUILDKIT=0"},
+			}, "unset DOCKER_BUILDKIT"},
+		} {
+			got, err := Discover(t.Context(), nil, tc.opts)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(got) != 0 {
+				t.Errorf("Discover(%+v) = %v, %v; want %q and no runtimes", tc.opts, got, err, tc.want)
+			}
 		}
 	})
 }

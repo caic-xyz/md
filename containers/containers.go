@@ -13,6 +13,7 @@ import (
 	"io"
 	"iter"
 	"log/slog"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -107,30 +108,116 @@ func redactCommandOutput(args []string, output string) string {
 	return output
 }
 
-// New returns a runtime wrapper for a Docker or Podman executable.
-// It rejects unsupported executable names, including an empty name.
-func New(executable string, logger *slog.Logger, env []string) (Runtime, error) {
-	switch runtimeName(executable) {
-	case "docker":
-		return newDocker(executable, logger, env), nil
-	case "podman":
-		return newPodman(executable, logger, env), nil
+// RuntimeName selects a runtime for Discover.
+type RuntimeName string
+
+// String implements flag.Value.
+func (r *RuntimeName) String() string {
+	return string(*r)
+}
+
+// Set implements flag.Value, rejecting unknown runtime names.
+func (r *RuntimeName) Set(value string) error {
+	candidate := RuntimeName(value)
+	if !candidate.Valid() {
+		return fmt.Errorf("invalid runtime %q; want docker or podman", value)
+	}
+	*r = candidate
+	return nil
+}
+
+// Valid reports whether r is an execution backend or the automatic default.
+func (r *RuntimeName) Valid() bool {
+	switch *r {
+	case RuntimeAuto, RuntimeDocker, RuntimePodman:
+		return true
 	default:
-		return nil, fmt.Errorf("unsupported container runtime %q: expected docker or podman", executable)
+		return false
 	}
 }
 
-func newBase(executable string, logger *slog.Logger, env []string, statsParser statsParser) base {
+// RuntimeName values identify supported workspace execution backends.
+const (
+	RuntimeAuto   RuntimeName = ""
+	RuntimeDocker RuntimeName = "docker"
+	RuntimePodman RuntimeName = "podman"
+)
+
+// DiscoverOptions configures the runtime selection and CLI environment.
+type DiscoverOptions struct {
+	Name       RuntimeName // RuntimeAuto selects both Docker and Podman.
+	Executable string      // Optional CLI path for an explicitly selected runtime. Defaults to a PATH lookup.
+	Env        []string    // Environment overrides for the probe and subsequent CLI calls.
+}
+
+// Discover returns installed runtimes in preference order. Docker requires
+// Buildx and enabled BuildKit. RuntimeAuto skips Docker with a warning when
+// Podman is available and returns the Docker error otherwise. An explicit
+// selection returns an error if its executable or prerequisites are missing.
+// A nil logger uses slog.Default.
+func Discover(ctx context.Context, logger *slog.Logger, opts DiscoverOptions) ([]Runtime, error) {
+	name := opts.Name
+	names := []RuntimeName{RuntimeDocker, RuntimePodman}
+	if name != RuntimeAuto {
+		if !name.Valid() {
+			return nil, fmt.Errorf("unsupported container runtime %q", name)
+		}
+		names = []RuntimeName{name}
+	}
+	if opts.Executable != "" && name == RuntimeAuto {
+		return nil, errors.New("a runtime executable requires an explicit runtime name")
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return base{name: runtimeName(executable), executable: executable, logger: logger, env: slices.Clone(env), statsParser: statsParser}
+
+	var runtimes []Runtime
+	var buildxErr error
+	for _, candidate := range names {
+		exe := opts.Executable
+		if exe == "" {
+			exe = string(candidate)
+		}
+		path, err := exec.LookPath(exe)
+		if err != nil {
+			if name != RuntimeAuto {
+				return nil, fmt.Errorf("finding %s: %w", name, err)
+			}
+			continue
+		}
+		if RuntimeName(runtimeName(path)) != candidate {
+			return nil, fmt.Errorf("runtime executable %q must match %s", path, candidate)
+		}
+		if candidate == RuntimeDocker {
+			d := newDocker(path, logger, opts.Env)
+			if buildxErr = d.checkBuildx(ctx); buildxErr != nil {
+				continue
+			}
+			runtimes = append(runtimes, d)
+		} else {
+			runtimes = append(runtimes, newPodman(path, logger, opts.Env))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(runtimes) == 0 {
+		if buildxErr != nil {
+			return nil, buildxErr
+		}
+		return nil, errors.New("no supported container runtime found (install Docker with Buildx or Podman)")
+	}
+	if buildxErr != nil {
+		logger.WarnContext(ctx, "skipping Docker runtime", "err", buildxErr)
+	}
+	return runtimes, nil
+}
+
+func newBase(executable string, logger *slog.Logger, env []string, statsParser statsParser) base {
+	return base{executable: executable, logger: logger, env: slices.Clone(env), statsParser: statsParser}
 }
 
 func runtimeName(executable string) string {
-	if executable == "" {
-		return ""
-	}
 	return strings.TrimSuffix(filepath.Base(executable), ".exe")
 }
 

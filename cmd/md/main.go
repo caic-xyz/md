@@ -218,7 +218,7 @@ func (cf *containerFlags) baseImage() (string, error) {
 type app struct {
 	logger               *slog.Logger
 	logLevel             *slog.LevelVar
-	runtimeOverride      md.Runtime
+	runtimeOverride      containers.RuntimeName
 	controlMasterEnabled bool
 	clients              []*md.Client
 }
@@ -246,25 +246,21 @@ func (a *app) enableVerbose(verbose bool) {
 	}
 }
 
-func (a *app) newClient() (*md.Client, error) {
-	var rt containers.Runtime
-	if a.runtimeOverride != md.RuntimeAuto {
-		var err error
-		rt, err = containers.New(string(a.runtimeOverride), a.logger, nil)
-		if err != nil {
-			return nil, err
-		}
+func (a *app) newClient(ctx context.Context) (*md.Client, error) {
+	runtimes, err := containers.Discover(ctx, a.logger, containers.DiscoverOptions{Name: a.runtimeOverride})
+	if err != nil {
+		return nil, err
 	}
-	return a.clientForRuntime(rt)
+	return a.clientForRuntime(ctx, runtimes[0])
 }
 
-func (a *app) clientForRuntime(rt containers.Runtime) (*md.Client, error) {
+func (a *app) clientForRuntime(ctx context.Context, rt containers.Runtime) (*md.Client, error) {
 	for _, c := range a.clients {
-		if rt == nil || c.Runtime.Name() == rt.Name() {
+		if c.Runtime.Name() == rt.Name() {
 			return c, nil
 		}
 	}
-	c, err := md.New(a.logger, rt, os.Stdout)
+	c, err := md.New(ctx, a.logger, rt, os.Stdout)
 	if err != nil {
 		return nil, err
 	}
@@ -274,36 +270,9 @@ func (a *app) clientForRuntime(rt containers.Runtime) (*md.Client, error) {
 	return c, nil
 }
 
-func (a *app) availableRuntimes() ([]containers.Runtime, error) {
-	if a.runtimeOverride != md.RuntimeAuto {
-		rt, err := containers.New(string(a.runtimeOverride), a.logger, nil)
-		if err != nil {
-			return nil, err
-		}
-		return []containers.Runtime{rt}, nil
-	}
-
-	var runtimes []containers.Runtime
-	for _, name := range []string{"docker", "podman"} {
-		path, err := exec.LookPath(name)
-		if err != nil {
-			continue
-		}
-		rt, err := containers.New(path, a.logger, nil)
-		if err != nil {
-			return nil, fmt.Errorf("creating %s runtime: %w", name, err)
-		}
-		runtimes = append(runtimes, rt)
-	}
-	if len(runtimes) == 0 {
-		return nil, errors.New("no supported container runtime found (install Docker or Podman)")
-	}
-	return runtimes, nil
-}
-
 // findContainerAndRepo finds the container and repository index for the
 // requested checkout and branch, defaulting to the current ones. Automatic
-// mode searches all installed runtimes. command identifies the subcommand
+// mode searches all available runtimes. command identifies the subcommand
 // for submodule handling and recovery guidance.
 func (a *app) findContainerAndRepo(ctx context.Context, cf *containerFlags, command string) (*md.Container, int, error) {
 	var err error
@@ -337,14 +306,14 @@ func (a *app) findContainerAndRepo(ctx context.Context, cf *containerFlags, comm
 			return nil, 0, err
 		}
 	}
-	runtimes, err := a.availableRuntimes()
+	runtimes, err := containers.Discover(ctx, a.logger, containers.DiscoverOptions{Name: a.runtimeOverride})
 	if err != nil {
 		return nil, 0, err
 	}
 	// Client setup can write the shared SSH keys and configuration.
 	clients := make([]*md.Client, 0, len(runtimes))
 	for _, rt := range runtimes {
-		c, err := a.clientForRuntime(rt)
+		c, err := a.clientForRuntime(ctx, rt)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -504,7 +473,7 @@ func noMatchingContainerError(gitRoot, branch string, branchExists bool, command
 // newContainer resolves a Container from flags. extraRepoSpecs holds
 // additional "path[:branch1[,branch2,...]]" strings (e.g. from -extra-repo in cmdStart).
 func (a *app) newContainer(ctx context.Context, cf *containerFlags, extraRepoSpecs, extraBranches []string) (*md.Container, error) {
-	c, err := a.newClient()
+	c, err := a.newClient(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1159,7 +1128,7 @@ func (a *app) cmdList(ctx context.Context, args []string) error {
 	if err := checkArgs(fs, 0); err != nil {
 		return err
 	}
-	c, err := a.newClient()
+	c, err := a.newClient(ctx)
 	if err != nil {
 		return err
 	}
@@ -1312,7 +1281,7 @@ func (a *app) cmdStop(ctx context.Context, args []string) error {
 		return err
 	}
 	if name := fs.Arg(0); name != "" {
-		c, err := a.newClient()
+		c, err := a.newClient(ctx)
 		if err != nil {
 			return err
 		}
@@ -1344,7 +1313,7 @@ func (a *app) cmdPurge(ctx context.Context, args []string) error {
 	// A bare container name may be passed as a positional argument for
 	// repo-less containers, which have no git root to search by.
 	if name := fs.Arg(0); name != "" {
-		c, err := a.newClient()
+		c, err := a.newClient(ctx)
 		if err != nil {
 			return err
 		}
@@ -1735,7 +1704,7 @@ func (a *app) cmdFork(ctx context.Context, args []string) error {
 	// auto-detect from the repo like push does.
 	var sourceCt *md.Container
 	if *source != "" {
-		c, err := a.newClient()
+		c, err := a.newClient(ctx)
 		if err != nil {
 			return err
 		}
@@ -1857,7 +1826,7 @@ func (a *app) cmdVNC(ctx context.Context, args []string) error {
 	}
 	var ct *md.Container
 	if name := fs.Arg(0); name != "" {
-		c, err := a.newClient()
+		c, err := a.newClient(ctx)
 		if err != nil {
 			return err
 		}
@@ -1930,7 +1899,7 @@ func (a *app) cmdSudoPassword(ctx context.Context, args []string) error {
 	// Accept a container name as positional arg, otherwise auto-detect.
 	var ct *md.Container
 	if name := fs.Arg(0); name != "" {
-		c, err := a.newClient()
+		c, err := a.newClient(ctx)
 		if err != nil {
 			return err
 		}
@@ -1969,7 +1938,7 @@ func (a *app) cmdBuildImage(ctx context.Context, args []string) error {
 	if err := checkArgs(fs, 0); err != nil {
 		return err
 	}
-	c, err := a.newClient()
+	c, err := a.newClient(ctx)
 	if err != nil {
 		return err
 	}
@@ -1987,7 +1956,7 @@ func (a *app) cmdPrune(ctx context.Context, args []string) error {
 	if err := checkArgs(fs, 0); err != nil {
 		return err
 	}
-	runtimes, err := a.availableRuntimes()
+	runtimes, err := containers.Discover(ctx, a.logger, containers.DiscoverOptions{Name: a.runtimeOverride})
 	if err != nil {
 		return err
 	}

@@ -57,7 +57,11 @@ func newSmokeClient(t *testing.T, rt string) *Client {
 		// Commit one layer per build instead of retaining every installer step.
 		"BUILDAH_LAYERS=false",
 	}
-	client, err := newClient(tmpHome, logger, testRuntime(t, rt, logger, clientEnv), io.Discard)
+	runtimes, err := containers.Discover(t.Context(), logger, containers.DiscoverOptions{Name: containers.RuntimeName(rt), Env: clientEnv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := newClient(t.Context(), tmpHome, logger, runtimes[0], io.Discard)
 	if err != nil {
 		t.Fatalf("newClient: %v", err)
 	}
@@ -109,7 +113,7 @@ func TestCheckSmokePodmanStore(t *testing.T) {
 	store := filepath.ToSlash(filepath.Join(home, ".local", "share", "containers", "storage"))
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
-		c, err := newClient(home, testLogger(t), testRuntime(t, exe, testLogger(t), []string{
+		c, err := newClient(t.Context(), home, testLogger(t), testRuntime(t, exe, testLogger(t), []string{
 			fakeRuntimeEnv + "=1",
 			fakeRuntimeInfoEnv + "=false\n" + store,
 			fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
@@ -134,7 +138,7 @@ func TestCheckSmokePodmanStore(t *testing.T) {
 				if graphRoot == "" {
 					graphRoot = filepath.ToSlash(filepath.Join(home, ".local", "share", "containers", "storage"))
 				}
-				c, err := newClient(home, testLogger(t), testRuntime(t, exe, testLogger(t), []string{
+				c, err := newClient(t.Context(), home, testLogger(t), testRuntime(t, exe, testLogger(t), []string{
 					fakeRuntimeEnv + "=1",
 					fakeRuntimeInfoEnv + "=" + tc.remote + "\n" + graphRoot,
 					fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),

@@ -24,7 +24,6 @@ import (
 )
 
 type base struct {
-	name        string
 	executable  string
 	logger      *slog.Logger
 	env         []string
@@ -33,7 +32,7 @@ type base struct {
 
 // Name returns the normalized runtime name.
 func (b *base) Name() string {
-	return b.name
+	return runtimeName(b.executable)
 }
 
 // Executable returns the runtime command used for execution.
@@ -120,7 +119,7 @@ func (b *base) InspectInfo(ctx context.Context, name string) (*InspectInfo, erro
 	if err != nil {
 		return nil, err
 	}
-	info, err := parseInspectInfo(b.name, name, []byte(out))
+	info, err := parseInspectInfo(b.Name(), name, []byte(out))
 	if err != nil {
 		return nil, err
 	}
@@ -217,12 +216,12 @@ func (b *base) WatchStats(ctx context.Context, names []string) (iter.Seq2[StatsS
 	cmd := b.command(ctx, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, fmt.Errorf("%s stats stdout: %w", b.name, err)
+		return nil, fmt.Errorf("%s stats stdout: %w", b.Name(), err)
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("%s stats: %w", b.name, err)
+		return nil, fmt.Errorf("%s stats: %w", b.Name(), err)
 	}
 	return func(yield func(StatsSample, error) bool) {
 		stoppedEarly := false
@@ -230,7 +229,7 @@ func (b *base) WatchStats(ctx context.Context, names []string) (iter.Seq2[StatsS
 		for scanner.Scan() {
 			line, err := normalizeStatsLine(scanner.Text())
 			if err != nil {
-				_ = yield(StatsSample{}, fmt.Errorf("%s stats: %w", b.name, err))
+				_ = yield(StatsSample{}, fmt.Errorf("%s stats: %w", b.Name(), err))
 				stoppedEarly = true
 				break
 			}
@@ -242,7 +241,7 @@ func (b *base) WatchStats(ctx context.Context, names []string) (iter.Seq2[StatsS
 				continue
 			}
 			if err != nil {
-				_ = yield(StatsSample{}, fmt.Errorf("%s stats: %w", b.name, err))
+				_ = yield(StatsSample{}, fmt.Errorf("%s stats: %w", b.Name(), err))
 				stoppedEarly = true
 				break
 			}
@@ -261,14 +260,14 @@ func (b *base) WatchStats(ctx context.Context, names []string) (iter.Seq2[StatsS
 			return
 		}
 		if scanErr != nil {
-			_ = yield(StatsSample{}, fmt.Errorf("%s stats: %w", b.name, scanErr))
+			_ = yield(StatsSample{}, fmt.Errorf("%s stats: %w", b.Name(), scanErr))
 			return
 		}
 		if waitErr != nil {
 			if msg := strings.TrimSpace(stderr.String()); msg != "" {
 				waitErr = fmt.Errorf("%w: %s", waitErr, msg)
 			}
-			_ = yield(StatsSample{}, fmt.Errorf("%s stats: %w", b.name, waitErr))
+			_ = yield(StatsSample{}, fmt.Errorf("%s stats: %w", b.Name(), waitErr))
 		}
 	}, nil
 }
@@ -285,11 +284,11 @@ func (b *base) WatchDieEvents(ctx context.Context, labelKey string) (iter.Seq2[E
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("%s events stdout: %w", b.name, err)
+		return nil, fmt.Errorf("%s events stdout: %w", b.Name(), err)
 	}
 	if err := cmd.Start(); err != nil {
 		cancel()
-		return nil, fmt.Errorf("%s events start: %w", b.name, err)
+		return nil, fmt.Errorf("%s events start: %w", b.Name(), err)
 	}
 	return func(yield func(Event, error) bool) {
 		waited := false
@@ -310,12 +309,12 @@ func (b *base) WatchDieEvents(ctx context.Context, labelKey string) (iter.Seq2[E
 			}
 		}
 		if err := scanner.Err(); err != nil && eventCtx.Err() == nil {
-			_ = yield(Event{}, fmt.Errorf("%s events scan: %w", b.name, err))
+			_ = yield(Event{}, fmt.Errorf("%s events scan: %w", b.Name(), err))
 			return
 		}
 		waited = true
 		if err := cmd.Wait(); err != nil && eventCtx.Err() == nil {
-			_ = yield(Event{}, fmt.Errorf("%s events wait: %w", b.name, err))
+			_ = yield(Event{}, fmt.Errorf("%s events wait: %w", b.Name(), err))
 		}
 	}, nil
 }
@@ -380,13 +379,13 @@ func matchingOSArch(platform, fallbackOS string) (osName, architecture string, o
 func (b *base) inspectLayers(ctx context.Context, args []string) (writableLayers, error) {
 	out, err := b.Run(ctx, "", args...)
 	if err != nil {
-		err = fmt.Errorf("%s container inspect: %w", b.name, err)
+		err = fmt.Errorf("%s container inspect: %w", b.Name(), err)
 	}
 	var layers writableLayers
 	for line := range strings.Lines(out) {
 		var layer writableLayer
 		if json.Unmarshal([]byte(line), &layer) != nil || layer.ID == "" || layer.Name == "" {
-			err = errors.Join(err, fmt.Errorf("%s container inspect returned invalid layer metadata", b.name))
+			err = errors.Join(err, fmt.Errorf("%s container inspect returned invalid layer metadata", b.Name()))
 			continue
 		}
 		layers = append(layers, layer)
@@ -415,7 +414,7 @@ func (b *base) fillDiskUsage(ctx context.Context, names []string, sizes map[stri
 	var missingErrs []error
 	for _, name := range missing {
 		if _, ok := sizes[name]; !ok {
-			missingErrs = append(missingErrs, fmt.Errorf("%s writable layer size unavailable for %q", b.name, name))
+			missingErrs = append(missingErrs, fmt.Errorf("%s writable layer size unavailable for %q", b.Name(), name))
 		}
 	}
 	if len(missingErrs) == 0 {
@@ -462,7 +461,7 @@ func (b *base) resourceStatsBatch(ctx context.Context, names []string) (map[stri
 		result[name] = s
 	}
 	if statsErr != nil {
-		statsErr = fmt.Errorf("%s stats: %w", b.name, statsErr)
+		statsErr = fmt.Errorf("%s stats: %w", b.Name(), statsErr)
 	}
 	return result, statsErr
 }

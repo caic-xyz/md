@@ -11,7 +11,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"iter"
@@ -57,6 +56,14 @@ var (
 )
 
 func testRuntime(t testing.TB, name string, logger *slog.Logger, env []string) containers.Runtime {
+	if name == "docker" || name == "podman" {
+		path := filepath.Join(t.TempDir(), name+filepath.Ext(sharedFakeDockerPath))
+		if err := linkOrCopyExecutable(testExecutablePath, path); err != nil {
+			t.Fatal(err)
+		}
+		name = path
+		env = append(slices.Clone(env), fakeRuntimeEnv+"=1", fakeRuntimeLogEnv+"="+filepath.Join(t.TempDir(), "runtime.log"))
+	}
 	if base := strings.TrimSuffix(filepath.Base(name), ".exe"); base != "docker" && base != "podman" {
 		src, err := exec.LookPath(name)
 		if err != nil {
@@ -74,11 +81,15 @@ func testRuntime(t testing.TB, name string, logger *slog.Logger, env []string) c
 			}
 		}
 	}
-	r, err := containers.New(name, logger, env)
+	kind := containers.RuntimeName(strings.TrimSuffix(filepath.Base(name), ".exe"))
+	env = append(slices.Clone(env), "DOCKER_BUILDKIT=1")
+	runtimes, err := containers.Discover(t.Context(), logger, containers.DiscoverOptions{
+		Name: kind, Executable: name, Env: env,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r
+	return runtimes[0]
 }
 
 func testRunningRuntime(t testing.TB, logger *slog.Logger) containers.Runtime {
@@ -210,73 +221,49 @@ func runRealSSH(args []string) int {
 	return 0
 }
 
-func TestRuntime(t *testing.T) {
-	t.Parallel()
-	t.Run("set", func(t *testing.T) {
-		t.Parallel()
-		t.Run("valid", func(t *testing.T) {
-			t.Parallel()
-			for _, want := range []Runtime{RuntimeAuto, RuntimeDocker, RuntimePodman} {
-				var got Runtime
-				if err := got.Set(want.String()); err != nil {
-					t.Fatalf("Set(%q): %v", want, err)
-				}
-				if got != want {
-					t.Fatalf("Set(%q) = %q, want %q", want, got, want)
-				}
-			}
-		})
-		t.Run("error", func(t *testing.T) {
-			t.Parallel()
-			got := RuntimeDocker
-			if err := got.Set("invalid"); err == nil {
-				t.Fatal("Set(invalid) succeeded")
-			}
-			if got != RuntimeDocker {
-				t.Fatalf("runtime changed to %q after invalid Set", got)
-			}
-		})
-	})
-	t.Run("flag", func(t *testing.T) {
-		t.Parallel()
-		t.Run("valid", func(t *testing.T) {
-			t.Parallel()
-			var selected Runtime
-			fs := flag.NewFlagSet("test", flag.ContinueOnError)
-			fs.SetOutput(io.Discard)
-			fs.Var(&selected, "runtime", "workspace runtime")
-			if err := fs.Parse([]string{"--runtime=podman"}); err != nil {
-				t.Fatalf("parse valid runtime: %v", err)
-			}
-			if selected != RuntimePodman {
-				t.Fatalf("runtime = %q, want %q", selected, RuntimePodman)
-			}
-		})
-		t.Run("error", func(t *testing.T) {
-			t.Parallel()
-			var selected Runtime
-			fs := flag.NewFlagSet("test", flag.ContinueOnError)
-			fs.SetOutput(io.Discard)
-			fs.Var(&selected, "runtime", "workspace runtime")
-			if err := fs.Parse([]string{"--runtime=invalid"}); err == nil || !strings.Contains(err.Error(), "invalid runtime") {
-				t.Fatalf("parse invalid runtime error = %v, want invalid runtime", err)
-			}
-		})
-	})
+func TestNew(t *testing.T) {
+	bin := t.TempDir()
+	suffix := filepath.Ext(sharedFakeDockerPath)
+	for _, name := range []string{"docker", "podman"} {
+		if err := linkOrCopyExecutable(testExecutablePath, filepath.Join(bin, name+suffix)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv(fakeRuntimeEnv, "1")
+	home := t.TempDir()
+	t.Setenv(fakeRuntimeLogEnv, filepath.Join(home, "runtime.log"))
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
 	t.Run("valid", func(t *testing.T) {
-		t.Parallel()
-		for _, rt := range []Runtime{RuntimeAuto, RuntimeDocker, RuntimePodman} {
-			if !rt.Valid() {
-				t.Errorf("%q.Valid() = false, want true", rt)
-			}
+		for _, tc := range []struct{ name, buildkit, want string }{
+			{"docker_first", "", "docker"},
+			{"podman_fallback", "0", "podman"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("DOCKER_BUILDKIT", tc.buildkit)
+				c, err := New(t.Context(), testLogger(t), nil, io.Discard)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := c.Runtime.Name(); got != tc.want {
+					t.Fatalf("discovered %q, want %q", got, tc.want)
+				}
+			})
 		}
 	})
 	t.Run("error", func(t *testing.T) {
-		t.Parallel()
-		invalid := Runtime("invalid")
-		if invalid.Valid() {
-			t.Error("invalid.Valid() = true, want false")
-		}
+		t.Run("canceled_discovery", func(t *testing.T) {
+			t.Setenv("DOCKER_BUILDKIT", "")
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, err := New(ctx, testLogger(t), nil, io.Discard); !errors.Is(err, context.Canceled) {
+				t.Fatalf("New error = %v, want context.Canceled", err)
+			}
+		})
 	})
 }
 
@@ -402,7 +389,7 @@ func TestClient(t *testing.T) {
 		t.Parallel()
 		home := t.TempDir()
 		logger := testLogger(t)
-		c, err := newClient(home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
+		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
 		if err != nil {
 			t.Fatalf("newClient: %v", err)
 		}
@@ -472,7 +459,7 @@ func TestClient(t *testing.T) {
 		t.Parallel()
 		home := t.TempDir()
 		logger := testLogger(t)
-		c, err := newClient(home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
+		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
 		if err != nil {
 			t.Fatalf("newClient: %v", err)
 		}
@@ -530,7 +517,7 @@ func TestClient(t *testing.T) {
 		t.Parallel()
 		home := t.TempDir()
 		logger := testLogger(t)
-		c, err := newClient(home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
+		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
 		if err != nil {
 			t.Fatalf("newClient: %v", err)
 		}
@@ -583,17 +570,6 @@ func TestClient(t *testing.T) {
 	})
 	t.Run("Runtime", func(t *testing.T) {
 		t.Parallel()
-		t.Run("new_defaults_to_docker", func(t *testing.T) {
-			t.Parallel()
-			tmp := t.TempDir()
-			c, err := newClient(tmp, testLogger(t), nil, io.Discard)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if c.Runtime == nil || c.Runtime.Name() == "" {
-				t.Error("New() should set Runtime")
-			}
-		})
 		t.Run("explicit", func(t *testing.T) {
 			t.Parallel()
 			logger := testLogger(t)
@@ -1636,6 +1612,9 @@ func runFakeSSH(args []string) int {
 }
 
 func runFakeRuntime(args []string, logPath string, localBase bool, containerState, runtimeError string) int {
+	if slices.Equal(args, []string{"buildx", "version"}) {
+		return 0
+	}
 	if err := appendFakeCommandLog(logPath, args); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "writing fake runtime log: %v\n", err)
 		return 1

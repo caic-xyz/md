@@ -42,42 +42,6 @@ import (
 	"github.com/caic-xyz/md/containers"
 )
 
-// Runtime identifies a workspace execution backend. RuntimeAuto leaves
-// backend selection to md's normal detection.
-type Runtime string
-
-// String implements flag.Value.
-func (r *Runtime) String() string {
-	return string(*r)
-}
-
-// Set implements flag.Value, rejecting unknown runtime names.
-func (r *Runtime) Set(value string) error {
-	candidate := Runtime(value)
-	if !candidate.Valid() {
-		return fmt.Errorf("invalid runtime %q; want docker or podman", value)
-	}
-	*r = candidate
-	return nil
-}
-
-// Valid reports whether r is an execution backend or the automatic default.
-func (r *Runtime) Valid() bool {
-	switch *r {
-	case RuntimeAuto, RuntimeDocker, RuntimePodman:
-		return true
-	default:
-		return false
-	}
-}
-
-// Runtime values identify supported workspace execution backends.
-const (
-	RuntimeAuto   Runtime = ""
-	RuntimeDocker Runtime = "docker"
-	RuntimePodman Runtime = "podman"
-)
-
 // DefaultMaxCPUs selects an automatic CPU limit at container launch: leave two
 // CPUs available to the runtime, allowing at least two CPUs when available.
 // The runtime's CPU count may differ from the host's with Docker Desktop or a
@@ -161,17 +125,17 @@ const specializedBuildContextPrefix = "rsc/specialized"
 // New creates a Client with global MD tool config and initialises SSH
 // infrastructure (keys, authorized_keys, config.d include).
 //
-// When logger is nil, slog.Default() is used. When runtime is nil, Docker or
-// Podman is auto-detected.
-func New(logger *slog.Logger, rt containers.Runtime, stdout io.Writer) (*Client, error) {
-	return newClient("", logger, rt, stdout)
+// When logger is nil, slog.Default() is used. When rt is nil, New discovers
+// Docker or Podman using ctx.
+func New(ctx context.Context, logger *slog.Logger, rt containers.Runtime, stdout io.Writer) (*Client, error) {
+	return newClient(ctx, "", logger, rt, stdout)
 }
 
 // newClient is like New but allows overriding the home and runtime. When
 // home is empty, os.UserHomeDir() is used and XDG_* env vars are respected.
 // When home is explicit, all paths derive from it unconditionally. When runtime
 // is nil, Docker or Podman is auto-detected.
-func newClient(home string, logger *slog.Logger, rt containers.Runtime, stdout io.Writer) (*Client, error) {
+func newClient(ctx context.Context, home string, logger *slog.Logger, rt containers.Runtime, stdout io.Writer) (*Client, error) {
 	fromEnv := home == ""
 	if fromEnv {
 		var err error
@@ -192,11 +156,11 @@ func newClient(home string, logger *slog.Logger, rt containers.Runtime, stdout i
 		logger = slog.Default()
 	}
 	if rt == nil {
-		var err error
-		rt, err = containers.New(defaultRuntimeExecutable(), logger, nil)
+		runtimes, err := containers.Discover(ctx, logger, containers.DiscoverOptions{})
 		if err != nil {
 			return nil, err
 		}
+		rt = runtimes[0]
 	}
 	c := &Client{
 		Home:           home,
@@ -215,16 +179,6 @@ func newClient(home string, logger *slog.Logger, rt containers.Runtime, stdout i
 		return nil, err
 	}
 	return c, nil
-}
-
-func defaultRuntimeExecutable() string {
-	if _, err := exec.LookPath("docker"); err == nil {
-		return "docker"
-	}
-	if _, err := exec.LookPath("podman"); err == nil {
-		return "podman"
-	}
-	return "docker"
 }
 
 // Client holds global MD tool state (paths, image config, SSH keys).

@@ -44,6 +44,7 @@ const (
 	fakeDiffSSHLogEnv      = "MD_TEST_FAKE_DIFF_SSH_LOG"
 	fakePruneRuntimeEnv    = "MD_TEST_FAKE_PRUNE_RUNTIME"
 	fakePruneRuntimeLogEnv = "MD_TEST_FAKE_PRUNE_RUNTIME_LOG"
+	fakeBuildxMissingEnv   = "MD_TEST_FAKE_BUILDX_MISSING"
 )
 
 func TestMain(m *testing.M) {
@@ -108,6 +109,9 @@ func runFakeDiffSSH(ctx context.Context, args []string) int {
 }
 
 func runFakeDiffRuntime(args []string) int {
+	if slices.Equal(args, []string{"buildx", "version"}) {
+		return 0
+	}
 	if len(args) > 0 && args[0] == "ps" {
 		key := "MD_TEST_CONTAINER_LIST"
 		if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "podman" {
@@ -141,24 +145,63 @@ func TestCmdPrune(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	logPath := filepath.Join(dir, "commands.log")
 	t.Setenv(fakePruneRuntimeEnv, "1")
-	t.Setenv(fakePruneRuntimeLogEnv, logPath)
+	t.Setenv("DOCKER_BUILDKIT", "")
 	t.Setenv("PATH", dir)
-	if err := newApp(io.Discard).cmdPrune(t.Context(), nil); err != nil {
-		t.Fatal(err)
-	}
-	log, err := os.ReadFile(logPath) //nolint:gosec // logPath is generated in a private test directory.
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, runtimeName := range []string{"docker", "podman"} {
-		for _, command := range []string{"images ", "ps -a ", "rmi md-specialized-unused", "builder prune -f"} {
-			if want := runtimeName + " " + command; !strings.Contains(string(log), want) {
-				t.Errorf("commands = %q, want %q", log, want)
+	t.Run("valid", func(t *testing.T) {
+		t.Run("all_runtimes", func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "commands.log")
+			t.Setenv(fakePruneRuntimeLogEnv, logPath)
+			if err := newApp(io.Discard).cmdPrune(t.Context(), nil); err != nil {
+				t.Fatal(err)
 			}
-		}
-	}
+			log, err := os.ReadFile(logPath) //nolint:gosec // logPath is generated in a private test directory.
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, runtimeName := range []string{"docker", "podman"} {
+				for _, command := range []string{"images ", "ps -a ", "rmi md-specialized-unused", "builder prune -f"} {
+					if want := runtimeName + " " + command; !strings.Contains(string(log), want) {
+						t.Errorf("commands = %q, want %q", log, want)
+					}
+				}
+			}
+		})
+		t.Run("fallback_without_buildx", func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "commands.log")
+			t.Setenv(fakePruneRuntimeLogEnv, logPath)
+			t.Setenv(fakeBuildxMissingEnv, "1")
+			if err := newApp(io.Discard).cmdPrune(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			log, err := os.ReadFile(logPath) //nolint:gosec // logPath is generated in a private test directory.
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(log), "docker images") || !strings.Contains(string(log), "podman images") {
+				t.Fatalf("commands = %s, want prune to use only Podman", log)
+			}
+		})
+	})
+	t.Run("error", func(t *testing.T) {
+		t.Setenv(fakePruneRuntimeLogEnv, filepath.Join(t.TempDir(), "commands.log"))
+		t.Run("explicit_docker_without_buildx", func(t *testing.T) {
+			t.Setenv(fakeBuildxMissingEnv, "1")
+			a := newApp(io.Discard)
+			a.runtimeOverride = containers.RuntimeDocker
+			if err := a.cmdPrune(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "Install the Docker Buildx plugin") {
+				t.Fatalf("explicit Docker error = %v, want Buildx installation guidance", err)
+			}
+		})
+		t.Run("explicit_docker_with_buildkit_disabled", func(t *testing.T) {
+			t.Setenv("DOCKER_BUILDKIT", "false")
+			a := newApp(io.Discard)
+			a.runtimeOverride = containers.RuntimeDocker
+			if err := a.cmdPrune(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "unset DOCKER_BUILDKIT") {
+				t.Fatalf("explicit Docker error = %v, want BuildKit environment guidance", err)
+			}
+		})
+	})
 }
 
 func copyTestExecutable(src, dst string) error {
@@ -195,6 +238,10 @@ func runFakePruneRuntime(args []string) int {
 		return 1
 	}
 	switch args[0] {
+	case "buildx":
+		if !slices.Equal(args, []string{"buildx", "version"}) || os.Getenv(fakeBuildxMissingEnv) == "1" {
+			return 1
+		}
 	case "images":
 		_, _ = fmt.Fprintln(os.Stdout, "sha256:unused\tmd-specialized-unused")
 	case "ps", "rmi", "builder":
@@ -219,14 +266,6 @@ func testLoggerOptions() *slog.HandlerOptions {
 			return a
 		},
 	}
-}
-
-func mustRuntime(t testing.TB, logger *slog.Logger, name string) containers.Runtime {
-	r, err := containers.New(name, logger, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return r
 }
 
 type testLogWriter struct {
@@ -286,7 +325,7 @@ func TestContainerFlags(t *testing.T) {
 func TestNewRunContainer(t *testing.T) {
 	t.Parallel()
 	logger := testLogger(t)
-	client := &md.Client{Logger: logger, Runtime: mustRuntime(t, logger, "docker")}
+	client := &md.Client{Logger: logger}
 	source := &md.Container{
 		Client: client,
 		Logger: logger.With(slog.String("cntr", "source")),
@@ -746,6 +785,7 @@ func setupCmdDiffContainer(t *testing.T, repoCount int) (ct *md.Container, logPa
 	logPath = filepath.Join(t.TempDir(), "ssh.log")
 	t.Setenv(fakeDiffSSHEnv, "1")
 	t.Setenv(fakeDiffSSHLogEnv, logPath)
+	t.Setenv("DOCKER_BUILDKIT", "")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	home := t.TempDir()
@@ -766,12 +806,14 @@ func setupCmdDiffContainer(t *testing.T, repoCount int) (ct *md.Container, logPa
 	if err := copyTestExecutable(exe, runtimePath); err != nil {
 		t.Fatal(err)
 	}
-	rt, err := containers.New(runtimePath, logger, []string{fakeDiffRuntimeEnv + "=1"})
+	runtimes, err := containers.Discover(t.Context(), logger, containers.DiscoverOptions{
+		Name: containers.RuntimeDocker, Executable: runtimePath, Env: []string{fakeDiffRuntimeEnv + "=1"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ct = &md.Container{
-		Client: &md.Client{Home: home, Logger: logger, Runtime: rt},
+		Client: &md.Client{Home: home, Logger: logger, Runtime: runtimes[0]},
 		Logger: logger,
 		Name:   "md-test",
 		State:  "running",
@@ -901,8 +943,9 @@ func TestFindContainerAndRepoSubmodule(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("MD_TEST_CONTAINER_LIST", string(list))
+	t.Setenv(fakeDiffRuntimeEnv, "1")
 	a := newApp(io.Discard)
-	a.runtimeOverride = md.RuntimeDocker
+	a.runtimeOverride = containers.RuntimeDocker
 	a.clients = []*md.Client{ct.Client}
 	branch := "module"
 	cf := &containerFlags{repo: &hm, branch: &branch}
