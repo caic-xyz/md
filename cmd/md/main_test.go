@@ -1005,13 +1005,13 @@ func TestResolveCaches(t *testing.T) {
 			t.Fatal("expected non-nil slice")
 		}
 		// Every well-known cache must appear.
-		present := make(map[string]bool)
+		present := make(map[string]struct{}, len(got))
 		for _, c := range got {
-			present[c.Name] = true
+			present[c.Name] = struct{}{}
 		}
 		for name, mounts := range md.WellKnownCaches {
 			for _, m := range mounts {
-				if !present[m.Name] {
+				if _, ok := present[m.Name]; !ok {
 					t.Errorf("well-known cache %q (%s) missing from default result", name, m.Name)
 				}
 			}
@@ -1044,16 +1044,16 @@ func TestResolveCaches(t *testing.T) {
 			}
 		}
 		// Other well-known caches should still be present.
-		present := make(map[string]bool)
+		present := make(map[string]struct{}, len(got))
 		for _, c := range got {
-			present[c.Name] = true
+			present[c.Name] = struct{}{}
 		}
 		for name, mounts := range md.WellKnownCaches {
 			if name == "go-mod" {
 				continue
 			}
 			for _, m := range mounts {
-				if !present[m.Name] {
+				if _, ok := present[m.Name]; !ok {
 					t.Errorf("cache %q unexpectedly absent", m.Name)
 				}
 			}
@@ -1118,12 +1118,12 @@ func TestResolveCaches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		present := make(map[string]bool)
+		present := make(map[string]struct{}, len(got))
 		for _, c := range got {
-			present[c.Name] = true
+			present[c.Name] = struct{}{}
 		}
 		for _, m := range md.WellKnownCaches["go-mod"] {
-			if !present[m.Name] {
+			if _, ok := present[m.Name]; !ok {
 				t.Errorf("go-mod cache %q should have been re-added", m.Name)
 			}
 		}
@@ -1133,7 +1133,7 @@ func TestResolveCaches(t *testing.T) {
 				continue
 			}
 			for _, m := range mounts {
-				if present[m.Name] {
+				if _, ok := present[m.Name]; ok {
 					t.Errorf("cache %q should not be present", m.Name)
 				}
 			}

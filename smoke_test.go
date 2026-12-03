@@ -315,7 +315,6 @@ CMD ["/bin/false"]
 // silently reusing a stale image. These builds are small enough to also run with
 // -short, which only skips the multi-gigabyte md-root/md-user builds.
 func ensureSmokeFixture(t *testing.T, ctx context.Context, c *Client, name, dockerfile string) string {
-	t.Helper()
 	sum := sha256.Sum256([]byte(dockerfile))
 	image := fmt.Sprintf("md-smoke-%s-%x", name, sum[:4])
 	if hasImage(ctx, c, image) {
@@ -336,7 +335,6 @@ func ensureSmokeFixture(t *testing.T, ctx context.Context, c *Client, name, dock
 // newSmokeContainer creates a named container without launching it, removing a
 // leftover container with the same name and registering cleanup.
 func newSmokeContainer(t *testing.T, ctx context.Context, c *Client, name string) *Container {
-	t.Helper()
 	ct, err := c.Container()
 	if err != nil {
 		t.Fatalf("Container: %v", err)
@@ -372,7 +370,6 @@ func smokeContainerUser(t *testing.T, c *Client) (uid, gid int) {
 // otherwise wait out its two-minute SSH timeout for a container that is already
 // gone.
 func waitForSmokeContainerExit(t *testing.T, ctx context.Context, c *Client, name string) (code int, logs string) {
-	t.Helper()
 	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		out, err := c.Runtime.Run(ctx, "", "inspect", "--format", "{{.State.Running}}", name)
@@ -385,7 +382,7 @@ func waitForSmokeContainerExit(t *testing.T, ctx context.Context, c *Client, nam
 		if time.Now().After(deadline) {
 			t.Fatalf("container %s is still running", name)
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond) //nolint:idiomcheck // Smoke test polls an external container runtime until the container exits.
 	}
 	out, err := c.Runtime.Run(ctx, "", "inspect", "--format", "{{.State.ExitCode}}", name)
 	if err != nil {
@@ -836,7 +833,7 @@ func TestSmoke(t *testing.T) {
 
 					t.Run("run_alpine", func(t *testing.T) {
 						subCtx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
-						defer cancel()
+						t.Cleanup(cancel)
 						out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman run --rm docker.io/alpine:latest echo hello-from-nested-podman"))
 						if err != nil {
 							t.Fatalf("podman run alpine: %v", err)
@@ -849,7 +846,7 @@ func TestSmoke(t *testing.T) {
 
 					t.Run("run_alpine_id", func(t *testing.T) {
 						subCtx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
-						defer cancel()
+						t.Cleanup(cancel)
 						out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman run --rm docker.io/alpine:latest id -u"))
 						if err != nil {
 							t.Fatalf("podman run id: %v", err)
@@ -862,7 +859,7 @@ func TestSmoke(t *testing.T) {
 
 					t.Run("pull_busybox", func(t *testing.T) {
 						subCtx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-						defer cancel()
+						t.Cleanup(cancel)
 						out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman pull docker.io/busybox:latest"))
 						if err != nil {
 							t.Fatalf("podman pull busybox: %v", err)
@@ -872,7 +869,7 @@ func TestSmoke(t *testing.T) {
 
 					t.Run("run_busybox", func(t *testing.T) {
 						subCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-						defer cancel()
+						t.Cleanup(cancel)
 						out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman run --rm docker.io/busybox:latest echo ok"))
 						if err != nil {
 							t.Fatalf("podman run busybox: %v", err)
@@ -1236,7 +1233,7 @@ func TestSmoke(t *testing.T) {
 					t.Skip("skipping: clean rebuild in short mode")
 				}
 				subCtx, cancel := context.WithTimeout(t.Context(), 45*time.Minute)
-				defer cancel()
+				t.Cleanup(cancel)
 
 				for _, img := range []string{"md-root-local", "md-user-local"} {
 					if hasImage(subCtx, client, img) {

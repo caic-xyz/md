@@ -527,7 +527,7 @@ func BenchmarkProvisionRepositories17(b *testing.B) {
 		ctx := b.Context()
 		for b.Loop() {
 			if err := provisionRepositories(ctx, 17, func(context.Context, int) error {
-				time.Sleep(time.Millisecond)
+				time.Sleep(time.Millisecond) //nolint:idiomcheck // Benchmark intentionally simulates 1ms I/O latency per repository.
 				return nil
 			}); err != nil {
 				b.Fatal(err)
@@ -5141,35 +5141,57 @@ func TestContainer(t *testing.T) {
 			}
 		})
 	})
-}
 
-func TestRepoContainerHooksPath(t *testing.T) {
-	t.Parallel()
-	for _, tt := range []struct {
-		name      string
-		hooksPath string
-		want      string
-	}{
-		{name: "relative", hooksPath: "scripts/hooks", want: "scripts/hooks"},
-		{name: "absolute", hooksPath: filepath.Join(t.TempDir(), "hooks")},
-		{name: "home_relative", hooksPath: "~/.config/git/hooks"},
-		{name: "escapes_repository", hooksPath: "../hooks"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
+	t.Run("Inspect", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("valid configured CPU metadata", func(t *testing.T) {
 			t.Parallel()
-			dir := t.TempDir()
-			runTestGit(t, t.Context(), dir, "init", "-q")
-			runTestGit(t, t.Context(), dir, "config", "core.hooksPath", tt.hooksPath)
-
-			got, err := (&Repo{GitRoot: dir}).containerHooksPath(t.Context(), testLogger(t))
+			runtimePath, err := os.Executable()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got != tt.want {
-				t.Errorf("containerHooksPath() = %q, want %q", got, tt.want)
+			logger := testLogger(t)
+			env := []string{
+				fakeRuntimeEnv + "=1",
+				fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
+				fakeRuntimeStateEnv + `=raw:[{"Platform":"linux/amd64","HostConfig":{"NanoCpus":1500000000,"CpusetCpus":"3,1-2"}}]`,
+			}
+			c := &Client{Logger: logger, Runtime: testRuntime(t, runtimePath, logger, env), env: env}
+			info, err := (&Container{Client: c, Name: "md-test"}).Inspect(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.CPULimit != 1.5 || !slices.Equal(info.CPUSet, []int{1, 2, 3}) {
+				t.Fatalf("Inspect CPU metadata = %+v", info)
 			}
 		})
-	}
+
+		t.Run("valid fills missing architecture", func(t *testing.T) {
+			t.Parallel()
+			runtimePath, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger := testLogger(t)
+			env := []string{
+				fakeRuntimeEnv + "=1",
+				fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
+			}
+			c := &Client{
+				Logger:  logger,
+				Runtime: testRuntime(t, runtimePath, logger, env),
+				env:     env,
+			}
+			info, err := (&Container{Client: c, Name: "md-test"}).Inspect(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.OS != "linux" || info.Architecture != "amd64" {
+				t.Fatalf("Inspect OS/Architecture = %q/%q, want linux/amd64", info.OS, info.Architecture)
+			}
+		})
+	})
 }
 
 func TestFork(t *testing.T) {
@@ -6021,57 +6043,6 @@ func TestMount(t *testing.T) {
 	})
 }
 
-func TestContainerInspect(t *testing.T) {
-	t.Parallel()
-
-	t.Run("valid configured CPU metadata", func(t *testing.T) {
-		t.Parallel()
-		runtimePath, err := os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
-		logger := testLogger(t)
-		env := []string{
-			fakeRuntimeEnv + "=1",
-			fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
-			fakeRuntimeStateEnv + `=raw:[{"Platform":"linux/amd64","HostConfig":{"NanoCpus":1500000000,"CpusetCpus":"3,1-2"}}]`,
-		}
-		c := &Client{Logger: logger, Runtime: testRuntime(t, runtimePath, logger, env), env: env}
-		info, err := (&Container{Client: c, Name: "md-test"}).Inspect(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.CPULimit != 1.5 || !slices.Equal(info.CPUSet, []int{1, 2, 3}) {
-			t.Fatalf("Inspect CPU metadata = %+v", info)
-		}
-	})
-
-	t.Run("valid fills missing architecture", func(t *testing.T) {
-		t.Parallel()
-		runtimePath, err := os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
-		logger := testLogger(t)
-		env := []string{
-			fakeRuntimeEnv + "=1",
-			fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
-		}
-		c := &Client{
-			Logger:  logger,
-			Runtime: testRuntime(t, runtimePath, logger, env),
-			env:     env,
-		}
-		info, err := (&Container{Client: c, Name: "md-test"}).Inspect(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.OS != "linux" || info.Architecture != "amd64" {
-			t.Fatalf("Inspect OS/Architecture = %q/%q, want linux/amd64", info.OS, info.Architecture)
-		}
-	})
-}
-
 func TestFillFromInspect(t *testing.T) {
 	t.Parallel()
 	// Both Docker and Podman inspect return a JSON array.
@@ -6590,6 +6561,35 @@ func TestRepo(t *testing.T) {
 				})
 			}
 		})
+	})
+
+	t.Run("ContainerHooksPath", func(t *testing.T) {
+		t.Parallel()
+		for _, tt := range []struct {
+			name      string
+			hooksPath string
+			want      string
+		}{
+			{name: "relative", hooksPath: "scripts/hooks", want: "scripts/hooks"},
+			{name: "absolute", hooksPath: filepath.Join(t.TempDir(), "hooks")},
+			{name: "home_relative", hooksPath: "~/.config/git/hooks"},
+			{name: "escapes_repository", hooksPath: "../hooks"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				dir := t.TempDir()
+				runTestGit(t, t.Context(), dir, "init", "-q")
+				runTestGit(t, t.Context(), dir, "config", "core.hooksPath", tt.hooksPath)
+
+				got, err := (&Repo{GitRoot: dir}).containerHooksPath(t.Context(), testLogger(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != tt.want {
+					t.Errorf("containerHooksPath() = %q, want %q", got, tt.want)
+				}
+			})
+		}
 	})
 }
 

@@ -30,6 +30,10 @@ type base struct {
 	statsParser statsParser
 }
 
+func newBase(executable string, logger *slog.Logger, env []string, statsParser statsParser) base {
+	return base{executable: executable, logger: logger, env: slices.Clone(env), statsParser: statsParser}
+}
+
 // Name returns the normalized runtime name.
 func (b *base) Name() string {
 	return runtimeName(b.executable)

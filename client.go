@@ -1277,11 +1277,11 @@ func resolveCaches(caches []CacheMount, home string, mountPaths []string) (activ
 	// - For cache destinations: intermediaries and the leaf itself.
 	// - For runtime -v mount targets: intermediaries and the leaf itself.
 	const base = "/home/user"
-	seen := map[string]bool{}
+	seen := map[string]struct{}{}
 	addDirWithParents := func(p string) {
-		seen[p] = true
+		seen[p] = struct{}{}
 		for dir := path.Dir(p); dir != base && dir != "." && dir != "/"; dir = path.Dir(dir) {
-			seen[dir] = true
+			seen[dir] = struct{}{}
 		}
 	}
 	for _, a := range active {

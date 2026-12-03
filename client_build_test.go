@@ -281,7 +281,6 @@ func TestKeysSHA(t *testing.T) {
 		{"authorized_keys", "authkeys"},
 	}
 	writeTestKeys := func(t *testing.T) string {
-		t.Helper()
 		dir := t.TempDir()
 		for _, f := range testKeys {
 			if err := os.WriteFile(filepath.Join(dir, f.name), []byte(f.content), 0o644); err != nil { //nolint:gosec // test data

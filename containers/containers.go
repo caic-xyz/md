@@ -213,10 +213,6 @@ func Discover(ctx context.Context, logger *slog.Logger, opts DiscoverOptions) ([
 	return runtimes, nil
 }
 
-func newBase(executable string, logger *slog.Logger, env []string, statsParser statsParser) base {
-	return base{executable: executable, logger: logger, env: slices.Clone(env), statsParser: statsParser}
-}
-
 func runtimeName(executable string) string {
 	return strings.TrimSuffix(filepath.Base(executable), ".exe")
 }

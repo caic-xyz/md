@@ -63,7 +63,6 @@ func TestDiscoverCheckouts(t *testing.T) {
 
 		// Create repos at various depths.
 		mkGit := func(parts ...string) {
-			t.Helper()
 			p := append(append([]string{root}, parts...), ".git")
 			if err := os.MkdirAll(filepath.Join(p...), 0o750); err != nil {
 				t.Fatal(err)
@@ -480,7 +479,6 @@ func TestCheckout(t *testing.T) {
 		dir := canonicalTempDir(t)
 
 		run := func(d string, args ...string) {
-			t.Helper()
 			cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // args are from test code
 			if d != "" {
 				cmd.Dir = d
@@ -556,7 +554,6 @@ func TestCheckout(t *testing.T) {
 
 		// mkBare creates a minimal bare repo layout under .git/modules/<parts...>.
 		mkBare := func(parts ...string) {
-			t.Helper()
 			base := filepath.Join(append([]string{dir, ".git", "modules"}, parts...)...)
 			for _, sub := range []string{"objects", "refs"} {
 				if err := os.MkdirAll(filepath.Join(base, sub), 0o750); err != nil {
@@ -745,7 +742,6 @@ func TestCheckout(t *testing.T) {
 		t.Parallel()
 		// Helper: set up a bare remote + clone with an initial commit on main.
 		setup := func(t *testing.T) (bare, clone string) {
-			t.Helper()
 			ctx := t.Context()
 			dir := t.TempDir()
 			bare = filepath.Join(dir, "remote.git")
@@ -775,7 +771,6 @@ func TestCheckout(t *testing.T) {
 
 		// Helper: run a git command in dir.
 		run := func(t *testing.T, dir string, args ...string) string {
-			t.Helper()
 			cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // args are from test code
 			cmd.Dir = dir
 			out, err := cmd.CombinedOutput()
@@ -867,7 +862,6 @@ func TestCheckout(t *testing.T) {
 		clone := filepath.Join(dir, "clone")
 
 		run := func(t *testing.T, d string, args ...string) string {
-			t.Helper()
 			cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // args are from test code
 			cmd.Dir = d
 			out, err := cmd.CombinedOutput()
@@ -930,9 +924,9 @@ func TestCheckout(t *testing.T) {
 		t.Run("ReachableViaLocalBranch", func(t *testing.T) { //nolint:paralleltest // subtests share git repo
 			// Create a local branch pointing at the container commit.
 			run(t, clone, "branch", "local-backup", containerCommit)
-			defer func() {
+			t.Cleanup(func() {
 				run(t, clone, "branch", "-D", "local-backup")
-			}()
+			})
 			ok, err := g.IsReachable(ctx, containerCommit)
 			if err != nil {
 				t.Fatal(err)
@@ -949,7 +943,6 @@ func TestCheckout(t *testing.T) {
 		dir := t.TempDir()
 
 		run := func(t *testing.T, d string, args ...string) string {
-			t.Helper()
 			cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // args are from test code
 			cmd.Dir = d
 			out, err := cmd.CombinedOutput()

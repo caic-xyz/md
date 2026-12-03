@@ -1487,7 +1487,7 @@ func removeAllWithRetry(path string) error {
 		if err == nil || runtime.GOOS != "windows" {
 			return err
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond) //nolint:idiomcheck // Windows holds exited fake executable handles briefly before RemoveAll succeeds.
 	}
 	return err
 }
