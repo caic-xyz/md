@@ -3364,6 +3364,89 @@ func TestContainer(t *testing.T) {
 			})
 		}
 	})
+	t.Run("sha256", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		client := testClient(t)
+		client.env = []string{fakeSSHEnv + "=1", "CDPATH=.", "GIT_ALLOW_PROTOCOL=file:ssh"}
+		ct := &Container{Client: client, Logger: testLogger(t), Name: "md-test"}
+
+		origin, subOrigin := canonicalTempDir(t), canonicalTempDir(t)
+		host, subHost, dst := canonicalTempDir(t), canonicalTempDir(t), canonicalTempDir(t)
+		runTestGit(t, ctx, "", "init", "-q", "--bare", "--object-format=sha256", "--initial-branch=main", origin)
+		runTestGit(t, ctx, "", "init", "-q", "--bare", "--object-format=sha256", "--initial-branch=main", subOrigin)
+
+		for _, dir := range []string{host, subHost} {
+			runTestGit(t, ctx, dir, "init", "-q", "--object-format=sha256", "--initial-branch=main")
+			runTestGit(t, ctx, dir, "config", "user.name", "Test")
+			runTestGit(t, ctx, dir, "config", "user.email", "test@example.invalid")
+		}
+		writeTestFile(t, filepath.Join(subHost, "sub.txt"), "sub\n")
+		runTestGit(t, ctx, subHost, "add", "sub.txt")
+		runTestGit(t, ctx, subHost, "commit", "-qm", "sub init")
+		runTestGit(t, ctx, subHost, "remote", "add", "origin", subOrigin)
+		runTestGit(t, ctx, subHost, "push", "-q", "-u", "origin", "main")
+		subCommit := runTestGit(t, ctx, subHost, "rev-parse", "HEAD")
+
+		runTestGit(t, ctx, host, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subHost, "sub")
+		runTestGit(t, ctx, host, "commit", "-qm", "add sha256 submodule")
+		runTestGit(t, ctx, host, "remote", "add", "origin", origin)
+		runTestGit(t, ctx, host, "push", "-q", "-u", "origin", "main")
+		hostCommit := runTestGit(t, ctx, host, "rev-parse", "HEAD")
+		runTestGit(t, ctx, host, "remote", "add", ct.Name, "user@"+ct.Name+":"+filepath.ToSlash(dst))
+
+		var stderr bytes.Buffer
+		if err := ct.initContainerRepo(ctx, host, filepath.ToSlash(dst), io.Discard, &stderr); err != nil {
+			t.Fatalf("initContainerRepo: %v: %s", err, stderr.String())
+		}
+		if got := runTestGit(t, ctx, dst, "rev-parse", "--show-object-format"); got != "sha256" {
+			t.Fatalf("container repo object format = %q, want sha256", got)
+		}
+
+		repo := &Repo{
+			GitRoot:       host,
+			ContainerPath: filepath.ToSlash(dst),
+			Branches:      []string{"main"},
+		}
+		if err := repo.ResolveDefaults(ctx, ct.Logger); err != nil {
+			t.Fatalf("ResolveDefaults: %v", err)
+		}
+		stderr.Reset()
+		transfer, err := ct.pushMappedBranchRefs(ctx, io.Discard, &stderr, repo)
+		if err != nil {
+			t.Fatalf("pushMappedBranchRefs: %v: %s", err, stderr.String())
+		}
+		if err := ct.configureContainerRemotes(ctx, io.Discard, &stderr, repo, true, transfer.setupCommands()...); err != nil {
+			t.Fatalf("configureContainerRemotes: %v: %s", err, stderr.String())
+		}
+		if got := runTestGit(t, ctx, dst, "rev-parse", "HEAD"); got != hostCommit {
+			t.Fatalf("container HEAD = %q, want %q", got, hostCommit)
+		}
+
+		stderr.Reset()
+		if err := ct.pushSubmodules(ctx, io.Discard, &stderr, filepath.ToSlash(dst), host, "", true); err != nil {
+			t.Fatalf("pushSubmodules: %v: %s", err, stderr.String())
+		}
+		dstSub := filepath.Join(dst, "sub")
+		if got := runTestGit(t, ctx, dstSub, "rev-parse", "--show-object-format"); got != "sha256" {
+			t.Fatalf("container submodule object format = %q, want sha256", got)
+		}
+		if got := runTestGit(t, ctx, dstSub, "rev-parse", "HEAD"); got != subCommit {
+			t.Fatalf("container submodule HEAD = %q, want %q", got, subCommit)
+		}
+
+		freshStore := filepath.Join(canonicalTempDir(t), "modules", "sub")
+		stderr.Reset()
+		if err := ct.initializeSubmoduleStore(ctx, io.Discard, &stderr, &Submodule{
+			ContainerPath: filepath.ToSlash(dstSub),
+			GitDir:        freshStore,
+		}); err != nil {
+			t.Fatalf("initializeSubmoduleStore: %v: %s", err, stderr.String())
+		}
+		if got := runTestGit(t, ctx, "", "--git-dir", freshStore, "rev-parse", "--show-object-format"); got != "sha256" {
+			t.Fatalf("host submodule store object format = %q, want sha256", got)
+		}
+	})
 	t.Run("pushRefspecs_skips_host_hooks", func(t *testing.T) {
 		t.Parallel()
 		if runtime.GOOS == "windows" {

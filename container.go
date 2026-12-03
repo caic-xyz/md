@@ -2782,9 +2782,7 @@ func (c *Container) Fork(ctx context.Context, stdout, stderr io.Writer, opts *Fo
 	for i := range extraRepos {
 		src := &extraRepos[i]
 		dst := &forkRepos[nSrc+i]
-		mp := shellQuote(src.ContainerPath)
-
-		if err := c.runCmdOut(ctx, "", fork.SSHCommand(nil, "git init -q "+mp), stdout, stderr); err != nil {
+		if err := fork.initContainerRepo(ctx, src.GitRoot, src.ContainerPath, stdout, stderr); err != nil {
 			return nil, fmt.Errorf("init extra repo %s in container: %w", src.ContainerPath, err)
 		}
 		bases := preflight.extraBases[i]
@@ -3266,6 +3264,10 @@ func (c *Container) initializeSubmoduleStore(ctx context.Context, stdout, stderr
 	} else if !os.IsNotExist(err) {
 		return err
 	}
+	format, err := c.runCmd(ctx, "", c.SSHCommand(nil, "git -C "+shellQuote(s.ContainerPath)+" rev-parse --show-object-format"))
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(s.GitDir), 0o700); err != nil {
 		return err
 	}
@@ -3274,7 +3276,12 @@ func (c *Container) initializeSubmoduleStore(ctx context.Context, stdout, stderr
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, os.RemoveAll(tmp)) }()
-	if err := c.runCmdOut(ctx, "", []string{"git", "init", "-q", "--bare", tmp}, stdout, stderr); err != nil {
+	initArgs := []string{"git", "init", "-q", "--bare"}
+	if flag := gitInitObjectFormatArg(format); flag != "" {
+		initArgs = append(initArgs, flag)
+	}
+	initArgs = append(initArgs, tmp)
+	if err := c.runCmdOut(ctx, "", initArgs, stdout, stderr); err != nil {
 		return err
 	}
 	// git submodule update sets core.worktree on an existing module gitdir and
@@ -4962,20 +4969,28 @@ func (c *Container) pushSubmodules(ctx context.Context, stdout, stderr io.Writer
 		// Use forward slashes: container is always Linux.
 		containerModuleDir := containerModulesBase + "/" + filepath.ToSlash(relPath)
 
+		// Use the same shallow-aware sender as ordinary repositories. Select
+		// local branches explicitly so batching also applies to submodules.
+		store := c.objectStore(hostModuleDir)
+		format, err := store.RunGit(ctx, "rev-parse", "--show-object-format")
+		if err != nil {
+			return fmt.Errorf("read submodule object format %s: %w", relPath, err)
+		}
 		// Initialize as bare so git push can transfer objects, then unset
 		// core.bare (git submodule update sets core.worktree on the module
 		// gitdir, which conflicts with core.bare=true). Also set
 		// receive.denyCurrentBranch=ignore so that git push works even though
 		// the repo is no longer bare after the unset.
-		initCmd := "git init -q --bare " + shellQuote(containerModuleDir) +
+		initCmd := "git init -q --bare"
+		if flag := gitInitObjectFormatArg(format); flag != "" {
+			initCmd += " " + shellQuote(flag)
+		}
+		initCmd += " " + shellQuote(containerModuleDir) +
 			" && git -C " + shellQuote(containerModuleDir) + " config --unset core.bare" +
 			" && git -C " + shellQuote(containerModuleDir) + " config receive.denyCurrentBranch ignore"
 		if err := c.runCmdOut(ctx, "", c.SSHCommand(nil, initCmd), stdout, stderr); err != nil {
 			return fmt.Errorf("init submodule %s: %w", relPath, err)
 		}
-		// Use the same shallow-aware sender as ordinary repositories. Select
-		// local branches explicitly so batching also applies to submodules.
-		store := c.objectStore(hostModuleDir)
 		branches, err := store.RunGit(ctx, "for-each-ref", "--format=%(refname)", "refs/heads/")
 		if err != nil {
 			return fmt.Errorf("list submodule branches %s: %w", relPath, err)
@@ -5468,9 +5483,8 @@ func (c *Container) provisionContainer(ctx context.Context, stdout, stderr io.Wr
 		}
 		if err := provisionRepositories(ctx, len(c.Repos), func(egCtx context.Context, repoIdx int) error {
 			r := &c.Repos[repoIdx]
-			mp := shellQuote(r.ContainerPath)
 
-			if err := c.runCmdOut(egCtx, "", c.SSHCommand(nil, "git init -q "+mp), stdout, stderr); err != nil {
+			if err := c.initContainerRepo(egCtx, r.GitRoot, r.ContainerPath, stdout, stderr); err != nil {
 				return fmt.Errorf("init repo %s in container: %w", r.ContainerPath, err)
 			}
 			seeded, err := seedContainerRepo(egCtx, c, r, minBytes, stdout, stderr)
@@ -5517,6 +5531,32 @@ func (c *Container) provisionContainer(ctx context.Context, stdout, stderr io.Wr
 	}
 
 	return result, nil
+}
+
+// initContainerRepo initializes containerPath inside the container with the
+// same Git object format (such as sha1 or sha256) as hostGitRoot.
+func (c *Container) initContainerRepo(ctx context.Context, hostGitRoot, containerPath string, stdout, stderr io.Writer) error {
+	format, err := c.runCmd(ctx, hostGitRoot, []string{"git", "rev-parse", "--show-object-format"})
+	if err != nil {
+		return fmt.Errorf("read object format: %w", err)
+	}
+	initCmd := "git init -q"
+	if flag := gitInitObjectFormatArg(format); flag != "" {
+		initCmd += " " + shellQuote(flag)
+	}
+	initCmd += " " + shellQuote(containerPath)
+	return c.runCmdOut(ctx, "", c.SSHCommand(nil, initCmd), stdout, stderr)
+}
+
+// gitInitObjectFormatArg returns the --object-format flag for git init when
+// format is a non-default Git object hash algorithm (such as sha256). Omitting
+// it for sha1 preserves compatibility with older Git builds in foreign images.
+func gitInitObjectFormatArg(format string) string {
+	format = strings.TrimSpace(format)
+	if format == "" || format == "sha1" {
+		return ""
+	}
+	return "--object-format=" + format
 }
 
 // seedRefPrefix namespaces temporary refs that advertise copied history to

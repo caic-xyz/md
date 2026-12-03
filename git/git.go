@@ -362,7 +362,7 @@ func (c *Checkout) SquashOnto(ctx context.Context, sourceRef, targetBranch, mess
 	return c.PushRef(ctx, "origin", newCommit, targetBranch, false)
 }
 
-// RevParse resolves a git ref to its full SHA-1 hash.
+// RevParse resolves a git ref to its full object hash.
 func (c *Checkout) RevParse(ctx context.Context, ref string) (string, error) {
 	return revParse(ctx, c.RunGit, ref)
 }
