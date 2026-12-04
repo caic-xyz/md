@@ -1,26 +1,9 @@
 #!/bin/bash
-# Install Standalone LLM Tools: OpenCode, Amp, Claude (as user)
+# Install Standalone LLM Tools: Amp, Claude (as user)
 set -euo pipefail
 echo "- $0"
 
 cd "$HOME"
-
-# OpenCode
-# The installer appends PATH to .bashrc; cleaned up by bashrc_cleanup.sh.
-# PATH setup is in bash.d/80-path.sh.
-# Resolve the version first so GITHUB_TOKEN avoids the installer's unauthenticated API limit.
-github_headers=()
-if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-  github_headers=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-fi
-opencode_version="$(
-  curl -fsSL "${github_headers[@]}" \
-    -H 'Accept: application/vnd.github+json' \
-    https://api.github.com/repos/anomalyco/opencode/releases/latest |
-    jq -er '.tag_name | ltrimstr("v")'
-)"
-readonly opencode_version
-curl -fsSL https://opencode.ai/install | VERSION="$opencode_version" bash
 
 # Amp
 curl -fsSL https://ampcode.com/install.sh | bash

@@ -32,8 +32,10 @@ if ! command -v pnpm >/dev/null 2>&1; then
 fi
 # Install OpenCode through npm's registry to avoid GitHub release API rate limits.
 # Its postinstall selects the executable from its platform-specific npm package.
+# TODO: OpenCode 2 ships as @opencode/cli with the same `opencode` executable; move to it once
+# caic and genai drive the OpenCode 2 CLI, and update both md install sites together.
 pnpm add -g --allow-build=opencode-ai \
-  @openai/codex@latest @earendil-works/pi-coding-agent@latest opencode-ai@latest
+  @openai/codex@latest @earendil-works/pi-coding-agent@latest opencode-ai@1
 
 # Use npm's flat layout to work around dsh's native-loader resolution bug
 # with pnpm's global virtual store:

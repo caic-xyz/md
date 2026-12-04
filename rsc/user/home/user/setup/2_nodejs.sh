@@ -29,12 +29,16 @@ export PATH="$PNPM_HOME/bin:$PATH"
 )
 
 # 2. Install Global Node Packages
-pnpm add -g \
+# OpenCode's postinstall selects the executable from its platform-specific npm package.
+# TODO: OpenCode 2 ships as @opencode/cli with the same `opencode` executable; move to it once
+# caic and genai drive the OpenCode 2 CLI, and update both md install sites together.
+pnpm add -g --allow-build=opencode-ai \
   agent-browser \
   @kilocode/cli \
   @earendil-works/pi-coding-agent \
   @openai/codex \
   @qwen-code/qwen-code \
+  opencode-ai@1 \
   chrome-devtools-mcp \
   eslint \
   prettier \

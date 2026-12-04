@@ -21,16 +21,8 @@ cd "$ANDROID_SDK_ROOT"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "${TMPDIR}"' EXIT
 
-# Get the latest commandlinetools download URL dynamically.
-# The URL embeds a build number that changes with each release, so we scrape
-# the Studio download page. Fall back to the well-known "latest" redirect if
-# the page layout changes.
-SDK_URL=$(curl -fsSL "https://developer.android.com/studio" | grep -o 'https://dl\.google\.com/android/repository/commandlinetools-linux-[0-9]*_latest\.zip' | head -n 1)
-if [ -z "$SDK_URL" ]; then
-  echo "Failed to determine SDK URL" >&2
-  exit 1
-fi
-curl -fsSL "$SDK_URL" -o "${TMPDIR}/cmdline-tools.zip"
+# The Studio download page links this unversioned URL to the latest commandlinetools.
+curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux_latest.zip -o "${TMPDIR}/cmdline-tools.zip"
 unzip -q "${TMPDIR}/cmdline-tools.zip" -d "${TMPDIR}"
 
 # Move cmdline-tools to proper location (sdkmanager expects this structure)
