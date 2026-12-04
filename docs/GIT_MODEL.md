@@ -250,11 +250,34 @@ against that branch's integration point.
 `md purge` deletes the container with its checkouts. Only mapped repositories
 synchronize with the host, so a repository that an agent cloned under
 `/home/user/src` itself is lost. Before it purges a running container, `md
-purge` lists such unmapped repositories directly in `/home/user/src` and refuses
-when one has uncommitted or untracked changes, commits on no remote-tracking
-ref, or stash entries. Pass `-force` to purge anyway. A stopped container is
+purge` lists such unmapped repositories directly in `/home/user/src` with
+their uncommitted, untracked, unpushed, and stashed work, and refuses. For each
+repository, it prints the `md pull` command that saves its work.
+Pass `-f` to purge anyway. A stopped container is
 purged without the check. Library callers get the same list from
 [`Container.UnmappedRepos`](../container.go).
+
+[`Container.FetchUnmapped`](../container.go) brings such a repository's work
+to the host before a purge. It fetches the repository's local branches and
+HEAD into a host repository that the caller chooses, by URL over the
+container's SSH alias, without adding a remote. The refs land under
+`refs/md/containers/<container>/unmapped/<directory>/`, as `heads/<branch>`
+and `HEAD`, and each fetch force-updates them. `md purge` does not know which
+host repositories received them, so the caller deletes them with
+[`Container.RemoveUnmappedRefs`](../container.go).
+
+### md pull of an unmapped repository
+
+Run `md pull` in a host checkout of the same repository. When no container
+maps that checkout, md looks in every running container for
+`/home/user/src/<name>`, where `<name>` is the checkout's directory name;
+`-unmapped <name>` overrides it and a container name argument selects the
+container. md commits the repository's pending changes, fetches it with
+`Container.FetchUnmapped`, then creates or fast-forwards the local branches
+`<container>/<branch>`, plus `<container>/detached` when the container's HEAD
+is detached. It never rewrites one of these branches or moves a checked-out
+one, and it deletes the `refs/md/` refs afterwards. A shallow container clone
+must be unshallowed first.
 
 ## Operating on a submodule
 

@@ -58,7 +58,7 @@ names the direction it moves work:
 | --- | --- |
 | `md start` | Copies the mapped branches, cached remote refs and tags into a new container, then checks out the primary branch there. Your branches do not move. |
 | `md diff` | Reports container work not yet integrated into the host branch. `md diff -full` reports the whole branch. It moves no branch. |
-| `md pull` | Commits the container's pending changes, then integrates every mapped branch into your host branches. It can rewrite host commit IDs. |
+| `md pull` | Commits the container's pending changes, then integrates every mapped branch into your host branches. It can rewrite host commit IDs. In a checkout no container maps, it fetches a repository an agent cloned under `/home/user/src` onto `<container>/<branch>` branches. |
 | `md push` | Saves the container's Git-visible work on timestamped backup branches, then replaces the container's mapped branches with your host state. |
 | `md fork` | Snapshots the container and starts a new one on new host branches. The source container is untouched. |
 

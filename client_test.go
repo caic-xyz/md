@@ -47,6 +47,7 @@ const (
 	fakeSSHFailureStatusEnv = "MD_TEST_FAKE_SSH_FAILURE_STATUS"
 	fakeSSHFailureTextEnv   = "MD_TEST_FAKE_SSH_FAILURE_TEXT"
 	fakeSSHLogEnv           = "MD_TEST_FAKE_SSH_LOG"
+	fakeSSHSrcEnv           = "MD_TEST_FAKE_SSH_SRC"
 	realSSHEnv              = "MD_TEST_REAL_SSH"
 )
 
@@ -1595,7 +1596,12 @@ func runFakeSSH(args []string) int {
 		}
 		return status
 	}
-	cmd := exec.CommandContext(ctx, "bash", "-c", strings.Join(args[hostIndex+1:], " ")) //nolint:gosec // test fake executes trusted test commands.
+	remote := strings.Join(args[hostIndex+1:], " ")
+	if src := os.Getenv(fakeSSHSrcEnv); src != "" {
+		// Map the container's repository directory to a host directory.
+		remote = strings.ReplaceAll(remote, unmappedReposRoot, src)
+	}
+	cmd := exec.CommandContext(ctx, "bash", "-c", remote) //nolint:gosec // test fake executes trusted test commands.
 	cmd.Env = append(os.Environ(), "LANG=C")
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout

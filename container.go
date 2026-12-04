@@ -2,7 +2,7 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
-// Container lifecycle, configuration, Git synchronization, and unmapped repository detection.
+// Container lifecycle, configuration, Git synchronization, and unmapped repository detection and fetch.
 
 package md
 
@@ -1247,8 +1247,8 @@ func (opts *ForkOpts) runtimeEnvOverrides() []string {
 	return args
 }
 
-// FetchOpts configures [Container.Fetch]. Its zero value fetches only what the
-// container already committed.
+// FetchOpts configures [Container.Fetch] and [Container.FetchUnmapped]. Its
+// zero value fetches only what the container already committed.
 type FetchOpts struct {
 	// Provider generates the commit message when Commit is set. A nil Provider
 	// uses a fixed message.
@@ -1278,7 +1278,7 @@ type PullOpts struct {
 }
 
 // FetchedBranch identifies an exact container branch tip observed by
-// [Container.Fetch].
+// [Container.Fetch] or [Container.FetchUnmapped].
 type FetchedBranch struct {
 	// BranchName is the short local branch name in the container, such as
 	// "main" or "caic-1".
@@ -1977,6 +1977,100 @@ func (c *Container) UnmappedRepos(ctx context.Context) ([]UnmappedRepo, error) {
 		return nil, fmt.Errorf("scan unmapped repositories: %w", err)
 	}
 	return parseUnmappedRepos(out)
+}
+
+// FetchUnmapped fetches the local branches and HEAD of the unmapped
+// repository at containerPath, as reported by [Container.UnmappedRepos], into
+// the host Git repository at hostRoot. Any host repository works; it is
+// typically a checkout of the same forge repository. The refs land under
+// [UnmappedFetch.RefPrefix]:
+//
+//	refs/md/containers/<container>/unmapped/<directory>/HEAD
+//	refs/md/containers/<container>/unmapped/<directory>/heads/<branch>
+//
+// The fetch goes by URL over the container's SSH alias, writes no FETCH_HEAD,
+// and adds no remote or other configuration to hostRoot. It force-updates
+// these refs, since the container may rewrite history, and prunes those of
+// deleted branches. It refuses a shallow clone whose history hostRoot lacks
+// rather than making hostRoot shallow; run git fetch --unshallow in the
+// container repository first. md never deletes these refs; call
+// [Container.RemoveUnmappedRefs] once they are no longer needed.
+//
+// containerPath must be a Git repository directly in /home/user/src, outside
+// every mapped repository, and its base name must be a valid Git ref
+// component. The container must be running. opts may be nil; FetchOpts.Commit
+// commits the repository's pending changes first, like [Container.Fetch].
+func (c *Container) FetchUnmapped(ctx context.Context, stdout, stderr io.Writer, containerPath, hostRoot string, opts *FetchOpts) (UnmappedFetch, error) {
+	dir, prefix, err := c.unmappedRefPrefix(ctx, containerPath)
+	if err != nil {
+		return UnmappedFetch{}, err
+	}
+	if err := c.checkContainerState(ctx, containerMustBeRunning); err != nil {
+		return UnmappedFetch{}, err
+	}
+	inspect := c.SSHCommand(nil, shellQuoteArgs([]string{"bash", "-c", unmappedHeadScript, "_", dir}))
+	head, err := c.runCmd(ctx, "", inspect)
+	if err != nil {
+		return UnmappedFetch{}, fmt.Errorf("inspect unmapped repository %s: %w", dir, err)
+	}
+	if opts != nil && opts.Commit {
+		if err := c.commitPending(ctx, stdout, stderr, dir, opts); err != nil {
+			return UnmappedFetch{}, fmt.Errorf("commit in unmapped repository %s: %w", dir, err)
+		}
+		// The commit moved HEAD.
+		if head, err = c.runCmd(ctx, "", inspect); err != nil {
+			return UnmappedFetch{}, fmt.Errorf("inspect unmapped repository %s: %w", dir, err)
+		}
+	}
+	headCommit, symref, _ := strings.Cut(head, "\n")
+	// Without --update-shallow, Git rejects the refs whose history passes a
+	// shallow root that hostRoot lacks, yet exits successfully. The HEAD check
+	// below detects that. The flag would make hostRoot shallow and cut the
+	// history of its own branches.
+	args := []string{
+		"git", "fetch", "-q", "--atomic", "--prune", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+		"user@" + c.Name + ":" + dir, "+refs/heads/*:" + prefix + "heads/*", "+HEAD:" + prefix + "HEAD",
+	}
+	if err := c.runCmdOut(ctx, hostRoot, args, stdout, stderr); err != nil {
+		return UnmappedFetch{}, fmt.Errorf("fetch unmapped repository %s: %w", dir, err)
+	}
+	g := &git.Checkout{Root: hostRoot, Logger: c.Logger}
+	refs, err := g.RunGit(ctx, "for-each-ref", "--format=%(objectname) %(refname)", prefix)
+	if err != nil {
+		return UnmappedFetch{}, err
+	}
+	branch, _ := strings.CutPrefix(symref, "refs/heads/")
+	f := UnmappedFetch{RefPrefix: prefix, Branch: branch}
+	for line := range strings.SplitSeq(refs, "\n") {
+		commit, ref, _ := strings.Cut(line, " ")
+		if ref == prefix+"HEAD" {
+			f.HEAD = commit
+		} else if b, ok := strings.CutPrefix(ref, prefix+"heads/"); ok {
+			f.Branches = append(f.Branches, FetchedBranch{BranchName: b, CommitHash: commit})
+		}
+	}
+	if f.HEAD != headCommit {
+		return UnmappedFetch{}, fmt.Errorf("fetch unmapped repository %s: the host did not receive HEAD %s; the container repository is a shallow clone, run git fetch --unshallow in it, or HEAD moved during the fetch", dir, headCommit)
+	}
+	return f, nil
+}
+
+// RemoveUnmappedRefs deletes the refs that [Container.FetchUnmapped] wrote
+// for containerPath in the host Git repository at hostRoot. It leaves the
+// refs of other directories and containers, and the submodule pins, in
+// place. md cannot know which host repositories a caller fetched into, so
+// [Container.Purge] does not call it. It needs no container.
+func (c *Container) RemoveUnmappedRefs(ctx context.Context, containerPath, hostRoot string) error {
+	_, prefix, err := c.unmappedRefPrefix(ctx, containerPath)
+	if err != nil {
+		return err
+	}
+	g := &git.Checkout{Root: hostRoot, Logger: c.Logger}
+	gd, err := g.RunGit(ctx, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return err
+	}
+	return deleteStoreRefs(ctx, c.objectStore(gd), prefix)
 }
 
 // DiscoverSubmodules discovers the declared, initialized submodule tree below
@@ -3404,8 +3498,8 @@ func (c *Container) fetchWithSubmoduleTree(ctx context.Context, stdout, stderr i
 		}
 	default:
 		if _, err := c.runCmd(ctx, "", c.SSHCommand(nil, commitPrefix+" && git add . && git diff --quiet HEAD -- .")); err != nil {
-			metadata := c.gatherGitMetadata(ctx, r)
-			diff := c.gatherGitDiff(ctx, r)
+			metadata := c.gatherGitMetadata(ctx, r.ContainerPath)
+			diff := c.gatherGitDiff(ctx, r.ContainerPath)
 			msgOpts := &git.CommitMsgOptions{ContextTokens: opts.ContextTokens, Progress: stderr}
 			if msg, err := git.GenerateCommitMsg(ctx, opts.Provider, metadata, diff, msgOpts); err != nil {
 				c.Logger.Log(ctx, slog.LevelWarn, "failed to generate commit message", "err", err)
@@ -3423,31 +3517,7 @@ func (c *Container) fetchWithSubmoduleTree(ctx context.Context, stdout, stderr i
 
 func (c *Container) fetchSubmodule(ctx context.Context, stdout, stderr io.Writer, modulePath string, s *Submodule, opts *FetchOpts) (retErr error) {
 	if opts != nil && opts.Commit {
-		prefix := "cd " + shellQuote(s.ContainerPath) + " && git add ."
-		msg := "Pull from md"
-		if opts.Provider != nil {
-			dirty, err := c.runCmd(ctx, "", c.SSHCommand(nil, prefix+` && status=0 && { git diff --cached --quiet || status=$?; } && if [ "$status" -gt 1 ]; then exit "$status"; fi && printf '%s' "$status"`))
-			if err != nil {
-				return err
-			}
-			if dirty == "1" {
-				r := &Repo{GitRoot: s.GitRoot, ContainerPath: s.ContainerPath}
-				metadata, diff := c.gatherGitMetadata(ctx, r), c.gatherGitDiff(ctx, r)
-				generated, err := git.GenerateCommitMsg(ctx, opts.Provider, metadata, diff, &git.CommitMsgOptions{ContextTokens: opts.ContextTokens, Progress: stderr})
-				if err != nil {
-					return err
-				}
-				if generated != "" {
-					msg = generated
-				}
-			}
-		}
-		flag := ""
-		if opts.NoVerify {
-			flag = " --no-verify"
-		}
-		script := prefix + " && status=0 && { git diff --cached --quiet || status=$?; } && if [ \"$status\" -eq 1 ]; then git commit -q" + flag + " -m " + shellQuote(msg) + "; elif [ \"$status\" -ne 0 ]; then exit \"$status\"; fi"
-		if err := c.runCmdOut(ctx, "", c.SSHCommand(nil, script), stdout, stderr); err != nil {
+		if err := c.commitPending(ctx, stdout, stderr, s.ContainerPath, opts); err != nil {
 			return fmt.Errorf("commit submodule %s: %w", modulePath, err)
 		}
 	}
@@ -3473,6 +3543,36 @@ func (c *Container) fetchSubmodule(ctx context.Context, stdout, stderr io.Writer
 	}
 	s.CommitHash = commit
 	return nil
+}
+
+// commitPending stages and commits the pending changes of the container
+// checkout at dir, honoring opts.Provider and opts.NoVerify. A clean checkout
+// stays unchanged.
+func (c *Container) commitPending(ctx context.Context, stdout, stderr io.Writer, dir string, opts *FetchOpts) error {
+	prefix := "cd " + shellQuote(dir) + " && git add ."
+	msg := "Pull from md"
+	if opts.Provider != nil {
+		dirty, err := c.runCmd(ctx, "", c.SSHCommand(nil, prefix+` && status=0 && { git diff --cached --quiet || status=$?; } && if [ "$status" -gt 1 ]; then exit "$status"; fi && printf '%s' "$status"`))
+		if err != nil {
+			return err
+		}
+		if dirty == "1" {
+			metadata, diff := c.gatherGitMetadata(ctx, dir), c.gatherGitDiff(ctx, dir)
+			generated, err := git.GenerateCommitMsg(ctx, opts.Provider, metadata, diff, &git.CommitMsgOptions{ContextTokens: opts.ContextTokens, Progress: stderr})
+			if err != nil {
+				return err
+			}
+			if generated != "" {
+				msg = generated
+			}
+		}
+	}
+	flag := ""
+	if opts.NoVerify {
+		flag = " --no-verify"
+	}
+	script := prefix + " && status=0 && { git diff --cached --quiet || status=$?; } && if [ \"$status\" -eq 1 ]; then git commit -q" + flag + " -m " + shellQuote(msg) + "; elif [ \"$status\" -ne 0 ]; then exit \"$status\"; fi"
+	return c.runCmdOut(ctx, "", c.SSHCommand(nil, script), stdout, stderr)
 }
 
 // checkoutPulledSubmodules gives each transferred submodule the checkout
@@ -3810,17 +3910,21 @@ func (c *Container) removeSubmoduleFetchRefs(ctx context.Context, root string) e
 		return err
 	}
 	return walkSubmoduleStores(gd, func(dir string) error {
-		store := c.objectStore(dir)
-		refs, err := store.RunGit(ctx, "for-each-ref", "--format=%(refname)", c.submoduleFetchRef(""))
-		if err != nil || refs == "" {
-			return err
-		}
-		var updates strings.Builder
-		for ref := range strings.SplitSeq(refs, "\n") {
-			fmt.Fprintf(&updates, "delete %s\n", ref)
-		}
-		return updateStoreRefs(ctx, store, updates.String())
+		return deleteStoreRefs(ctx, c.objectStore(dir), c.submoduleFetchRef(""))
 	})
+}
+
+// deleteStoreRefs deletes every ref under prefix, which ends with a slash.
+func deleteStoreRefs(ctx context.Context, store *git.ObjectStore, prefix string) error {
+	refs, err := store.RunGit(ctx, "for-each-ref", "--format=%(refname)", prefix)
+	if err != nil || refs == "" {
+		return err
+	}
+	var updates strings.Builder
+	for ref := range strings.SplitSeq(refs, "\n") {
+		fmt.Fprintf(&updates, "delete %s\n", ref)
+	}
+	return updateStoreRefs(ctx, store, updates.String())
 }
 
 // repairSubmoduleStores makes every host module store usable as a submodule
@@ -4585,19 +4689,20 @@ func (c *Container) waitForSSH(ctx context.Context, deadline time.Time) error {
 }
 
 // gatherGitMetadata runs SSH commands to collect branch, stat, and log from
-// the container. This data is always small.
-func (c *Container) gatherGitMetadata(ctx context.Context, r *Repo) string {
-	repo := shellQuote(r.ContainerPath)
+// the container checkout at dir. This data is always small.
+func (c *Container) gatherGitMetadata(ctx context.Context, dir string) string {
+	repo := shellQuote(dir)
 	cmd := "cd " + repo + " && " + gitBaseRefCommand() + " && echo '=== Branch ===' && git rev-parse --abbrev-ref HEAD && echo && echo '=== Files Changed ===' && git -c core.quotePath=true -c color.ui=false diff --no-color --no-ext-diff --no-textconv --stat --stat-width=80 --stat-name-width=60 --stat-count=100 --cached HEAD -- . && echo && echo '=== Recent Commits ===' && git -c color.ui=false log -5 --no-color --format='%H %s' \"$base_ref\" -- ."
 	out, _ := c.runCmd(ctx, "", c.SSHCommand(nil, cmd))
 	return out
 }
 
-// gatherGitDiff runs SSH to get the full patience diff from the container.
-// Explicit formatting flags keep repository and user Git configuration from
-// changing the patch consumed by the commit-message generator.
-func (c *Container) gatherGitDiff(ctx context.Context, r *Repo) string {
-	repo := shellQuote(r.ContainerPath)
+// gatherGitDiff runs SSH to get the full patience diff from the container
+// checkout at dir. Explicit formatting flags keep repository and user Git
+// configuration from changing the patch consumed by the commit-message
+// generator.
+func (c *Container) gatherGitDiff(ctx context.Context, dir string) string {
+	repo := shellQuote(dir)
 	cmd := "cd " + repo + " && git -c core.quotePath=true -c color.ui=false diff --no-color --no-ext-diff --no-textconv --patience --find-renames=50% --src-prefix=a/ --dst-prefix=b/ --output-indicator-new=+ --output-indicator-old=- --output-indicator-context=' ' --submodule=short --no-relative --unified=10 --cached HEAD -- ."
 	out, _ := c.runCmd(ctx, "", c.SSHCommand(nil, cmd))
 	return out
@@ -5990,6 +6095,29 @@ func (c *Container) sendEnv(ctx context.Context, stdout io.Writer, opts *StartOp
 	return nil
 }
 
+// unmappedRefPrefix validates the unmapped repository path containerPath and
+// returns it cleaned with the host ref namespace that FetchUnmapped fills.
+// git check-ref-format validates the namespace, so it has no glob character
+// that for-each-ref would expand.
+func (c *Container) unmappedRefPrefix(ctx context.Context, containerPath string) (dir, prefix string, err error) {
+	dir = path.Clean(containerPath)
+	for i := range c.Repos {
+		m := path.Clean(c.Repos[i].ContainerPath)
+		if dir == m || strings.HasPrefix(dir, strings.TrimSuffix(m, "/")+"/") {
+			return "", "", fmt.Errorf("%s is inside the mapped repository %s", dir, m)
+		}
+	}
+	if !path.IsAbs(dir) || path.Dir(dir) != unmappedReposRoot {
+		return "", "", fmt.Errorf("unmapped repository %q is not directly in %s", containerPath, unmappedReposRoot)
+	}
+	name := path.Base(dir)
+	prefix = "refs/md/containers/" + c.Name + "/unmapped/" + name + "/"
+	if _, err := c.runCmd(ctx, "", []string{"git", "check-ref-format", prefix + "HEAD"}); err != nil {
+		return "", "", fmt.Errorf("unmapped repository %s: %s is not a valid Git ref name", dir, prefix+"HEAD")
+	}
+	return dir, prefix, nil
+}
+
 // UnmappedRepo is a Git repository inside a container that no mapped
 // repository contains, such as a clone that a coding agent made itself. md
 // synchronizes only mapped repositories, so purging the container destroys
@@ -6032,6 +6160,22 @@ type UnmappedRepo struct {
 // can hold those commits.
 func (u *UnmappedRepo) AtRisk() bool {
 	return u.Error != "" || u.Changed > 0 || u.Untracked > 0 || u.Unpushed > 0 || u.Stashes > 0
+}
+
+// UnmappedFetch is what [Container.FetchUnmapped] fetched from an unmapped
+// repository.
+type UnmappedFetch struct {
+	// RefPrefix is the host ref namespace holding the fetched refs, such as
+	// "refs/md/containers/md-caic-main/unmapped/other/". It ends with a slash.
+	RefPrefix string
+	// Branches are the repository's local branches, sorted by name. Each is
+	// at RefPrefix + "heads/" + BranchName.
+	Branches []FetchedBranch
+	// HEAD is the commit checked out in the container, at RefPrefix + "HEAD".
+	HEAD string
+	// Branch is the checked-out branch, read just before the transfer. Empty
+	// when HEAD is detached.
+	Branch string
 }
 
 // unmappedReposRoot is the container directory that holds the repositories.
@@ -6126,6 +6270,19 @@ for sub in "$root"/*/; do
 		inspect "$sub"
 	fi
 done
+`
+
+// unmappedHeadScript checks that "$1" is the top level of a Git repository
+// and not a symbolic link, like unmappedReposScript, then prints the HEAD
+// commit and, on a second line, the full name of the branch HEAD refers to.
+// The second line is absent when HEAD is detached.
+const unmappedHeadScript = `dir=$1
+if [ -L "$dir" ] || [ ! -e "$dir/.git" ]; then
+	printf '%s is not a Git repository\n' "$dir" >&2
+	exit 1
+fi
+git -C "$dir" rev-parse --verify HEAD || exit
+git -C "$dir" symbolic-ref --quiet HEAD || [ "$?" -eq 1 ]
 `
 
 // parseUnmappedRepos parses unmappedReposScript output.

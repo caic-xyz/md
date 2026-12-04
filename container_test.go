@@ -2,7 +2,7 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
-// Tests for container types, lifecycle, Git synchronization, and unmapped repository detection.
+// Tests for container types, lifecycle, Git synchronization, and unmapped repository detection and fetch.
 
 package md
 
@@ -2894,6 +2894,184 @@ func TestContainer(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), missingRepo) || !strings.Contains(err.Error(), `container "md-test"`) {
 			t.Fatalf("SyncDefaultBranch error = %v, want source repository/container context", err)
 		}
+	})
+	t.Run("FetchUnmapped", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("the fake SSH transport runs bash")
+		}
+		ctx := t.Context()
+		home := t.TempDir()
+		writeTestSSHConfig(t, home)
+		// src stands for the container's /home/user/src.
+		src := canonicalTempDir(t)
+		mappedHost := t.TempDir()
+		runTestGit(t, ctx, mappedHost, "init", "-q")
+		runTestGit(t, ctx, mappedHost, "remote", "add", "md-test", "user@md-test:/home/user/src/caic")
+		logger := testLogger(t)
+		env := []string{
+			fakeSSHEnv + "=1",
+			fakeSSHSrcEnv + "=" + src,
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		}
+		c := &Container{
+			Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger), env: env},
+			Logger: logger,
+			Name:   "md-test",
+			Repos:  []Repo{{GitRoot: mappedHost, Branches: []string{"main"}, ContainerPath: "/home/user/src/caic"}},
+		}
+
+		other := filepath.Join(src, "other")
+		runTestGit(t, ctx, "", "init", "-q", "--initial-branch=main", other)
+		writeTestFile(t, filepath.Join(other, "f"), "1\n")
+		runTestGit(t, ctx, other, "add", "f")
+		runTestGit(t, ctx, other, "commit", "-qm", "one")
+		runTestGit(t, ctx, other, "branch", "feature")
+		writeTestFile(t, filepath.Join(other, "f"), "2\n")
+		for _, dir := range []string{"caic", "plain", "bad name"} {
+			if err := os.Mkdir(filepath.Join(src, dir), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runTestGit(t, ctx, filepath.Join(src, "bad name"), "init", "-q")
+
+		host := t.TempDir()
+		runTestGit(t, ctx, host, "init", "-q", "--initial-branch=main")
+		runTestGit(t, ctx, host, "commit", "-q", "--allow-empty", "-m", "host")
+		hostCommit := runTestGit(t, ctx, host, "rev-parse", "HEAD")
+		const prefix = "refs/md/containers/md-test/unmapped/other/"
+		kept := []string{
+			"refs/md/containers/md-other/unmapped/other/HEAD",
+			"refs/md/containers/md-test/submodule/pins/" + hostCommit,
+			"refs/md/containers/md-test/unmapped/other2/HEAD",
+		}
+		// A stale ref of the same name, unrelated to the container history.
+		for _, ref := range append([]string{prefix + "heads/main"}, kept...) {
+			runTestGit(t, ctx, host, "update-ref", ref, hostCommit)
+		}
+		config := runTestGit(t, ctx, host, "config", "--local", "--list")
+		fetch := func(opts *FetchOpts) UnmappedFetch {
+			var stderr bytes.Buffer
+			got, err := c.FetchUnmapped(ctx, io.Discard, &stderr, "/home/user/src/other", host, opts)
+			if err != nil {
+				t.Fatalf("FetchUnmapped: %v: %s", err, stderr.String())
+			}
+			for _, b := range got.Branches {
+				if ref := runTestGit(t, ctx, host, "rev-parse", got.RefPrefix+"heads/"+b.BranchName); ref != b.CommitHash {
+					t.Errorf("host branch %s = %s, want %s", b.BranchName, ref, b.CommitHash)
+				}
+			}
+			if ref := runTestGit(t, ctx, host, "rev-parse", got.RefPrefix+"HEAD"); ref != got.HEAD {
+				t.Errorf("host HEAD = %s, want %s", ref, got.HEAD)
+			}
+			return got
+		}
+
+		//nolint:paralleltest // Each step changes the repository that the next step fetches.
+		t.Run("branches_and_commit", func(t *testing.T) {
+			got := fetch(&FetchOpts{Commit: true})
+			if status := runTestGit(t, ctx, other, "status", "--porcelain"); status != "" {
+				t.Errorf("pending work was not committed: %q", status)
+			}
+			main := runTestGit(t, ctx, other, "rev-parse", "main")
+			want := UnmappedFetch{
+				RefPrefix: prefix,
+				Branches: []FetchedBranch{
+					{BranchName: "feature", CommitHash: runTestGit(t, ctx, other, "rev-parse", "feature")},
+					{BranchName: "main", CommitHash: main},
+				},
+				HEAD:   main,
+				Branch: "main",
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("FetchUnmapped()\n got %+v\nwant %+v", got, want)
+			}
+			if after := runTestGit(t, ctx, host, "config", "--local", "--list"); after != config {
+				t.Errorf("host configuration changed:\n%s\nwant\n%s", after, config)
+			}
+			if _, err := os.Stat(filepath.Join(host, ".git", "FETCH_HEAD")); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("FETCH_HEAD was written: %v", err)
+			}
+		})
+		//nolint:paralleltest // Each step changes the repository that the next step fetches.
+		t.Run("detached_head", func(t *testing.T) {
+			runTestGit(t, ctx, other, "switch", "-q", "--detach", "feature")
+			got := fetch(nil)
+			if want := runTestGit(t, ctx, other, "rev-parse", "feature"); got.HEAD != want || got.Branch != "" {
+				t.Errorf("FetchUnmapped() HEAD %s branch %q, want %s and no branch", got.HEAD, got.Branch, want)
+			}
+		})
+		//nolint:paralleltest // Each step changes the repository that the next step fetches.
+		t.Run("history_rewrite", func(t *testing.T) {
+			runTestGit(t, ctx, other, "switch", "-q", "main")
+			runTestGit(t, ctx, other, "commit", "-q", "--amend", "-m", "rewritten")
+			runTestGit(t, ctx, other, "branch", "-D", "feature")
+			got := fetch(nil)
+			main := runTestGit(t, ctx, other, "rev-parse", "main")
+			want := []FetchedBranch{{BranchName: "main", CommitHash: main}}
+			if !reflect.DeepEqual(got.Branches, want) || got.HEAD != main {
+				t.Errorf("FetchUnmapped() = %+v, want branches %+v at HEAD %s", got, want, main)
+			}
+		})
+		//nolint:paralleltest // Rejections must not disturb the refs that the next step removes.
+		t.Run("error", func(t *testing.T) {
+			for p, want := range map[string]string{
+				"other":                         "is not directly in /home/user/src",
+				"/home/user/other":              "is not directly in /home/user/src",
+				"/home/user/src":                "is not directly in /home/user/src",
+				"/home/user/src/a/b":            "is not directly in /home/user/src",
+				"/home/user/src/caic":           "is inside the mapped repository /home/user/src/caic",
+				"/home/user/src/caic/sub":       "is inside the mapped repository /home/user/src/caic",
+				"/home/user/src/bad name":       "is not a valid Git ref name",
+				"/home/user/src/.other":         "is not a valid Git ref name",
+				"/home/user/src/a*b":            "is not a valid Git ref name",
+				"/home/user/src/a?b":            "is not a valid Git ref name",
+				"/home/user/src/a[b":            "is not a valid Git ref name",
+				"/home/user/src/repo.lock":      "is not a valid Git ref name",
+				"/home/user/src/plain":          "is not a Git repository",
+				"/home/user/src/missing":        "is not a Git repository",
+				"/home/user/src/other/../caic/": "is inside the mapped repository",
+			} {
+				if _, err := c.FetchUnmapped(ctx, io.Discard, io.Discard, p, host, nil); err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("FetchUnmapped(%q) = %v, want error containing %q", p, err, want)
+				}
+			}
+		})
+		//nolint:paralleltest // Must leave no ref that the next step would see.
+		t.Run("shallow", func(t *testing.T) {
+			origin := t.TempDir()
+			runTestGit(t, ctx, origin, "init", "-q", "--initial-branch=main")
+			for _, m := range []string{"a", "b", "c"} {
+				runTestGit(t, ctx, origin, "commit", "-q", "--allow-empty", "-m", m)
+			}
+			runTestGit(t, ctx, src, "clone", "-q", "--depth=1", "file://"+filepath.ToSlash(origin), "shallow")
+			_, err := c.FetchUnmapped(ctx, io.Discard, io.Discard, "/home/user/src/shallow", host, nil)
+			if err == nil || !strings.Contains(err.Error(), "run git fetch --unshallow in it") {
+				t.Errorf("FetchUnmapped(shallow) = %v, want the unshallow advice", err)
+			}
+			if got := runTestGit(t, ctx, host, "rev-parse", "--is-shallow-repository"); got != "false" {
+				t.Errorf("host became shallow: %s", got)
+			}
+			if err := c.RemoveUnmappedRefs(ctx, "/home/user/src/shallow", host); err != nil {
+				t.Fatal(err)
+			}
+		})
+		//nolint:paralleltest // Removes the refs that the preceding steps fetched.
+		t.Run("RemoveUnmappedRefs", func(t *testing.T) {
+			if err := c.RemoveUnmappedRefs(ctx, "/home/user/src/a*b", host); err == nil || !strings.Contains(err.Error(), "is not a valid Git ref name") {
+				t.Errorf("RemoveUnmappedRefs(a*b) = %v, want an invalid ref name error", err)
+			}
+			if err := c.RemoveUnmappedRefs(ctx, "/home/user/src/other", host); err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Split(runTestGit(t, ctx, host, "for-each-ref", "--format=%(refname)", "refs/md/"), "\n")
+			if !reflect.DeepEqual(got, kept) {
+				t.Errorf("refs after RemoveUnmappedRefs = %q, want %q", got, kept)
+			}
+		})
 	})
 	t.Run("FetchRecursive", func(t *testing.T) {
 		t.Parallel()
@@ -6999,5 +7177,19 @@ func TestUnmappedReposScript(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("scan\n got %+v\nwant %+v", got, want)
+	}
+
+	// A container that maps no repository reports every repository in root.
+	unmapped, err := parseUnmappedRepos(run(root, "bash", "-c", unmappedReposScript, "_", root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := make([]string, 0, len(unmapped))
+	for i := range unmapped {
+		paths = append(paths, unmapped[i].ContainerPath)
+	}
+	wantPaths := []string{p("ahead"), p("broken"), p("caic"), p("clean"), p("detached"), p("dirty dir"), p("local"), p("stashed"), p("worktree")}
+	if !reflect.DeepEqual(paths, wantPaths) {
+		t.Errorf("scan without mapped repositories\n got %q\nwant %q", paths, wantPaths)
 	}
 }

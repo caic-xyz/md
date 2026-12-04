@@ -147,7 +147,7 @@ func usage() {
 		"  fork          Snapshot container and create a new one on forked branches\n"+
 		"  list          List running md containers\n"+
 		"  prune         Remove unused md images and build cache from all available runtimes\n"+
-		"  pull          Pull changes from container back to local branch\n"+
+		"  pull          Pull changes from container back to local branch, or an unmapped repository's branches\n"+
 		"  purge         Stop and remove the container permanently\n"+
 		"  push          Force-push current repo state into the running container\n"+
 		"  run <cmd>     Start a temporary container, run a command, then clean up\n"+
@@ -378,7 +378,7 @@ func (a *app) findContainerAndRepo(ctx context.Context, cf *containerFlags, comm
 				return nil, 0, fmt.Errorf("checking local branch %q: %w", branch, err)
 			}
 		}
-		return nil, 0, noMatchingContainerError(g.Root, branch, branchExists, command, cts)
+		return nil, 0, noMatchingContainerError{describeNoMatchingContainer(g.Root, branch, branchExists, command, cts)}
 	case 1:
 		ct := matched[0]
 		// SSH configuration and Git remotes share a name across runtimes.
@@ -435,7 +435,7 @@ func selectRepoTarget(ctx context.Context, ct *md.Container, repoIdx int, cf *co
 	return target, nil
 }
 
-func noMatchingContainerError(gitRoot, branch string, branchExists bool, command string, cts []*md.Container) error {
+func describeNoMatchingContainer(gitRoot, branch string, branchExists bool, command string, cts []*md.Container) error {
 	mappedSet := map[string]struct{}{}
 	for _, ct := range cts {
 		for i := range ct.Repos {
@@ -1302,7 +1302,9 @@ func (a *app) cmdPurge(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("purge", flag.ExitOnError)
 	verbose := addVerboseFlag(fs)
 	cf := addContainerFlags(fs, false)
-	force := fs.Bool("force", false, "Purge even when unmapped repositories in the container have work at risk")
+	var force bool
+	fs.BoolVar(&force, "f", false, "Purge even when the container holds unmapped repositories")
+	fs.BoolVar(&force, "force", false, "Alias for -f")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1321,18 +1323,18 @@ func (a *app) cmdPurge(ctx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("no container named %s", name)
 		}
-		return purge(ctx, ct, *force)
+		return purge(ctx, ct, force)
 	}
 	ct, _, err := a.findContainerAndRepo(ctx, cf, "purge")
 	if err != nil {
 		return err
 	}
-	return purge(ctx, ct, *force)
+	return purge(ctx, ct, force)
 }
 
-// purge purges ct unless a repository cloned inside it outside the mapped
-// repositories holds work at risk and force is false. A stopped container, or
-// one that cannot be scanned, is purged without the check.
+// purge purges ct unless it holds a repository cloned outside the mapped
+// repositories and force is false. A stopped container, or one that cannot be
+// scanned, is purged without the check.
 func purge(ctx context.Context, ct *md.Container, force bool) error {
 	if ct.State == "running" {
 		repos, err := ct.UnmappedRepos(ctx)
@@ -1346,28 +1348,28 @@ func purge(ctx context.Context, ct *md.Container, force bool) error {
 }
 
 // checkUnmappedRepos lists on w the unmapped repositories that purging the
-// container named name deletes. It returns an error when one has work at risk
-// and force is false.
+// container named name deletes, each that Git can inspect with the md pull
+// command that saves its work. It returns an error when there is one and
+// force is false.
 func checkUnmappedRepos(w io.Writer, name string, repos []md.UnmappedRepo, force bool) error {
-	var clean []string
-	atRisk := 0
+	if len(repos) == 0 {
+		return nil
+	}
+	_, _ = fmt.Fprintf(w, "Unmapped repositories in %s:\n", name)
+	fetchable := false
 	for i := range repos {
 		u := &repos[i]
-		if !u.AtRisk() {
-			clean = append(clean, u.ContainerPath)
-			continue
-		}
-		if atRisk == 0 {
-			_, _ = fmt.Fprintf(w, "Unmapped repositories in %s with work at risk:\n", name)
-		}
-		atRisk++
 		_, _ = fmt.Fprintf(w, "- %s: %s\n", u.ContainerPath, describeUnmappedRepo(u))
+		if u.Error == "" {
+			fetchable = true
+			_, _ = fmt.Fprintf(w, "  %s\n", shellQuoteArgs([]string{"md", "pull", "-unmapped", filepath.Base(u.ContainerPath), name}))
+		}
 	}
-	if len(clean) != 0 {
-		_, _ = fmt.Fprintf(w, "Unmapped clean repositories in %s: %s\n", name, strings.Join(clean, ", "))
+	if fetchable {
+		_, _ = fmt.Fprintln(w, "To keep a repository's work, run its md pull in a host checkout of the same repository.")
 	}
-	if atRisk != 0 && !force {
-		return fmt.Errorf("refusing to purge %s: save the work at risk listed above or pass -force", name)
+	if !force {
+		return fmt.Errorf("refusing to purge %s: it holds unmapped repositories; pass -f to purge anyway", name)
 	}
 	return nil
 }
@@ -1464,9 +1466,18 @@ func (a *app) cmdPull(ctx context.Context, args []string) (retErr error) {
 		return err
 	}
 	fs := flag.NewFlagSet("pull", flag.ExitOnError)
+	fs.Usage = func() {
+		_, _ = fmt.Fprint(fs.Output(), "usage: md pull [flags] [container]\n\n"+
+			"Without a container mapping the current repository, md pull looks for a\n"+
+			"repository an agent cloned as ~/src/<name> in a running container,\n"+
+			"where <name> is -unmapped or the current repository's directory name. It\n"+
+			"commits its pending changes and fetches each branch as <container>/<branch>.\n\n")
+		fs.PrintDefaults()
+	}
 	verbose := addVerboseFlag(fs)
 	cf := addContainerFlags(fs, false)
 	all := fs.Bool("all", false, "Operate on all repos, not just the current one")
+	unmapped := fs.String("unmapped", "", "Pull the unmapped repository ~/src/<name> (default: the current repository's directory name)")
 	noDescribe := fs.Bool("no-describe", false, "Skip AI-generated commit description; use a fixed commit message")
 	fs.BoolVar(noDescribe, "n", false, "Alias for -no-describe")
 	noVerify := fs.Bool("no-verify", false, "Skip pre-commit and commit-msg hooks when committing container changes")
@@ -1475,15 +1486,40 @@ func (a *app) cmdPull(ctx context.Context, args []string) (retErr error) {
 		return err
 	}
 	a.enableVerbose(*verbose)
-	if err := checkArgs(fs, 0); err != nil {
+	if err := checkArgs(fs, 1); err != nil {
 		return err
 	}
 	if *tokens < git.MinCommitMessageTokens {
 		return fmt.Errorf("--tokens must be at least %d", git.MinCommitMessageTokens)
 	}
-	ct, repoIdx, err := a.findContainerAndRepo(ctx, cf, "pull")
-	if err != nil {
-		return err
+	// An explicit container or -unmapped selects an unmapped repository;
+	// otherwise one is looked up only when no container maps the checkout.
+	var ct *md.Container
+	repoIdx := 0
+	var unmappedPath string
+	if fs.Arg(0) == "" && *unmapped == "" {
+		var mappedErr error
+		if ct, repoIdx, mappedErr = a.findContainerAndRepo(ctx, cf, "pull"); mappedErr != nil {
+			if !errors.As(mappedErr, new(noMatchingContainerError)) {
+				return mappedErr
+			}
+			if ct, unmappedPath, err = a.findUnmappedRepo(ctx, cf, "", ""); err != nil {
+				return errors.Join(mappedErr, err)
+			}
+			if ct == nil {
+				return mappedErr
+			}
+		}
+	} else {
+		if *all {
+			return errors.New("-all cannot be combined with a container name or -unmapped")
+		}
+		if ct, unmappedPath, err = a.findUnmappedRepo(ctx, cf, fs.Arg(0), *unmapped); err != nil {
+			return err
+		}
+		if ct == nil {
+			return fmt.Errorf("no running container holds an unmapped repository %s", unmappedPath)
+		}
 	}
 	var p genai.Provider
 	if !*noDescribe {
@@ -1509,6 +1545,9 @@ func (a *app) cmdPull(ctx context.Context, args []string) (retErr error) {
 			}
 		}()
 	}
+	if unmappedPath != "" {
+		return pullUnmapped(ctx, ct, unmappedPath, cf, &md.FetchOpts{Provider: p, ContextTokens: *tokens, Commit: true, NoVerify: *noVerify})
+	}
 	if !*all {
 		target, err := selectRepoTarget(ctx, ct, repoIdx, cf)
 		if err != nil {
@@ -1523,6 +1562,156 @@ func (a *app) cmdPull(ctx context.Context, args []string) (retErr error) {
 		})
 	}
 	return eg.Wait()
+}
+
+// findUnmappedRepo returns the running container holding the unmapped
+// repository whose directory is named dir, with its container path. dir
+// defaults to the base name of the host checkout. name restricts the search
+// to that container; otherwise every running container is scanned. It
+// returns a nil container when none holds the repository.
+func (a *app) findUnmappedRepo(ctx context.Context, cf *containerFlags, name, dir string) (*md.Container, string, error) {
+	if dir == "" {
+		root, err := hostCheckoutRoot(ctx, cf, a.logger)
+		if err != nil {
+			return nil, "", err
+		}
+		dir = filepath.Base(root)
+	}
+	var candidates []*md.Container
+	if name != "" {
+		c, err := a.newClient(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		ct, err := c.Get(ctx, name)
+		if err != nil {
+			return nil, "", fmt.Errorf("no container named %s", name)
+		}
+		if ct.State != "running" {
+			return nil, "", fmt.Errorf("container %s is %s; start it first", name, ct.State)
+		}
+		candidates = append(candidates, ct)
+	} else {
+		runtimes, err := containers.Discover(ctx, a.logger, containers.DiscoverOptions{Name: a.runtimeOverride})
+		if err != nil {
+			return nil, "", err
+		}
+		for _, rt := range runtimes {
+			c, err := a.clientForRuntime(ctx, rt)
+			if err != nil {
+				return nil, "", err
+			}
+			cts, err := c.List(ctx)
+			if err != nil {
+				return nil, "", fmt.Errorf("listing %s containers: %w", rt.Name(), err)
+			}
+			for _, ct := range cts {
+				if ct.State == "running" {
+					candidates = append(candidates, ct)
+				}
+			}
+		}
+	}
+	paths := make([]string, len(candidates))
+	var wg sync.WaitGroup
+	for i, ct := range candidates {
+		wg.Go(func() {
+			repos, err := ct.UnmappedRepos(ctx)
+			if err != nil {
+				a.logger.WarnContext(ctx, "cannot scan for unmapped repositories", "container", ct.Name, "err", err)
+				return
+			}
+			for j := range repos {
+				if filepath.Base(repos[j].ContainerPath) == dir {
+					paths[i] = repos[j].ContainerPath
+				}
+			}
+		})
+	}
+	wg.Wait()
+	var matched []*md.Container
+	var containerPath string
+	for i, ct := range candidates {
+		if paths[i] != "" {
+			matched = append(matched, ct)
+			containerPath = paths[i]
+		}
+	}
+	switch len(matched) {
+	case 0:
+		return nil, dir, nil
+	case 1:
+		return matched[0], containerPath, nil
+	default:
+		names := make([]string, len(matched))
+		for i, ct := range matched {
+			names[i] = ct.Name
+		}
+		return nil, "", fmt.Errorf("multiple containers hold an unmapped repository %s: %s; pass the container name", dir, strings.Join(names, ", "))
+	}
+}
+
+// hostCheckoutRoot returns the root of the host checkout that -repo or the
+// current directory names.
+func hostCheckoutRoot(ctx context.Context, cf *containerFlags, logger *slog.Logger) (string, error) {
+	dir := *cf.repo
+	if dir == "" {
+		var err error
+		if dir, err = os.Getwd(); err != nil {
+			return "", err
+		}
+	}
+	g, err := git.RootDir(ctx, dir, logger)
+	if err != nil {
+		return "", fmt.Errorf("not in a git repository: %w", err)
+	}
+	return g.Root, nil
+}
+
+// pullUnmapped commits the pending changes of the unmapped repository at
+// containerPath in ct, then fetches its branches into the host checkout as
+// <container>/<branch>, and a detached HEAD as <container>/detached. It
+// creates or fast-forwards these branches and never rewrites one. The refs
+// that md.Container.FetchUnmapped wrote are removed afterwards.
+func pullUnmapped(ctx context.Context, ct *md.Container, containerPath string, cf *containerFlags, opts *md.FetchOpts) (retErr error) {
+	root, err := hostCheckoutRoot(ctx, cf, ct.Logger)
+	if err != nil {
+		return err
+	}
+	f, err := ct.FetchUnmapped(ctx, os.Stdout, os.Stderr, containerPath, root, opts)
+	if err != nil {
+		// A rejected shallow fetch can leave branch refs behind.
+		_ = ct.RemoveUnmappedRefs(ctx, containerPath, root)
+		return err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, ct.RemoveUnmappedRefs(ctx, containerPath, root))
+	}()
+	return updateUnmappedBranches(ctx, os.Stdout, &git.Checkout{Root: root, Logger: ct.Logger}, ct.Name, &f)
+}
+
+// updateUnmappedBranches creates or fast-forwards the local branches
+// <name>/<branch> in g from the refs of f, and <name>/detached when the
+// container's HEAD is detached. Git refuses to rewrite a branch or to move a
+// checked-out one. It lists the updated branches on w.
+func updateUnmappedBranches(ctx context.Context, w io.Writer, g *git.Checkout, name string, f *md.UnmappedFetch) error {
+	args := []string{"fetch", "--no-write-fetch-head", "--no-tags", "."}
+	for _, b := range f.Branches {
+		args = append(args, f.RefPrefix+"heads/"+b.BranchName+":refs/heads/"+name+"/"+b.BranchName)
+	}
+	if f.Branch == "" {
+		args = append(args, f.RefPrefix+"HEAD:refs/heads/"+name+"/detached")
+	}
+	if _, err := g.RunGit(ctx, args...); err != nil {
+		return fmt.Errorf("update local branches %s/*: %w", name, err)
+	}
+	for _, b := range f.Branches {
+		_, _ = fmt.Fprintf(w, "%s/%s at %s\n", name, b.BranchName, b.CommitHash)
+	}
+	if f.Branch == "" {
+		_, _ = fmt.Fprintf(w, "%s/detached at %s\n", name, f.HEAD)
+	}
+	return nil
 }
 
 func commitMessageTokensFromEnv() (int, error) {
@@ -2014,6 +2203,11 @@ func cmdVersion(args []string) error {
 	_, err := fmt.Printf("md %s\n", version)
 	return err
 }
+
+// noMatchingContainerError reports that no container maps the checkout.
+type noMatchingContainerError struct{ error }
+
+func (e noMatchingContainerError) Unwrap() error { return e.error }
 
 func noArgs(cmd string, args []string) error {
 	if len(args) > 0 {

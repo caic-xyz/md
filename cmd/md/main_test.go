@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -594,7 +595,7 @@ func TestNoMatchingContainerError(t *testing.T) {
 
 	t.Run("no_repository_mapping_suggests_start", func(t *testing.T) {
 		t.Parallel()
-		err := noMatchingContainerError("/src/project with spaces", "feature-$(touch-pwn)", true, "diff", []*md.Container{
+		err := describeNoMatchingContainer("/src/project with spaces", "feature-$(touch-pwn)", true, "diff", []*md.Container{
 			{Repos: []md.Repo{{GitRoot: "/src/other", Branches: []string{"main"}}}},
 		})
 		for _, want := range []string{
@@ -609,7 +610,7 @@ func TestNoMatchingContainerError(t *testing.T) {
 
 	t.Run("missing_explicit_branch_requires_a_choice", func(t *testing.T) {
 		t.Parallel()
-		err := noMatchingContainerError("/src/project", "typo", false, "diff", nil)
+		err := describeNoMatchingContainer("/src/project", "typo", false, "diff", nil)
 		for _, want := range []string{
 			`local branch "typo" does not exist`,
 			"create it or choose an existing branch before starting a container",
@@ -625,7 +626,7 @@ func TestNoMatchingContainerError(t *testing.T) {
 
 	t.Run("other_mapped_branches_suggest_diff_choices", func(t *testing.T) {
 		t.Parallel()
-		err := noMatchingContainerError("/src/project with spaces", "missing", false, "diff", []*md.Container{
+		err := describeNoMatchingContainer("/src/project with spaces", "missing", false, "diff", []*md.Container{
 			{Repos: []md.Repo{{GitRoot: "/src/project with spaces", Branches: []string{"main", "feature-$(touch-pwn)"}}}},
 			{Repos: []md.Repo{{GitRoot: "/src/project with spaces", Branches: []string{"main"}}}},
 		})
@@ -677,11 +678,15 @@ func TestCheckUnmappedRepos(t *testing.T) {
 	t.Parallel()
 	clean := md.UnmappedRepo{ContainerPath: "/home/user/src/ref", URL: "https://example.com/ref.git", Branch: "main", Upstream: "origin/main", Ahead: 1}
 	work := md.UnmappedRepo{ContainerPath: "/home/user/src/work dir", Branch: "fix", Changed: 1, Unpushed: 2}
-	wantRisk := "Unmapped repositories in md-x with work at risk:\n" +
-		"- /home/user/src/work dir: branch fix, no upstream, 1 changed, 2 unpushed commits\n" +
-		"- /home/user/src/broken: cannot inspect: fatal: bad object HEAD\n" +
-		"Unmapped clean repositories in md-x: /home/user/src/ref\n"
 	broken := md.UnmappedRepo{ContainerPath: "/home/user/src/broken", Error: "fatal: bad object HEAD"}
+	repos := []md.UnmappedRepo{clean, work, broken}
+	want := "Unmapped repositories in md-x:\n" +
+		"- /home/user/src/ref: https://example.com/ref.git, branch main tracking origin/main\n" +
+		"  md pull -unmapped ref md-x\n" +
+		"- /home/user/src/work dir: branch fix, no upstream, 1 changed, 2 unpushed commits\n" +
+		"  md pull -unmapped 'work dir' md-x\n" +
+		"- /home/user/src/broken: cannot inspect: fatal: bad object HEAD\n" +
+		"To keep a repository's work, run its md pull in a host checkout of the same repository.\n"
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
 		for name, tc := range map[string]struct {
@@ -690,8 +695,7 @@ func TestCheckUnmappedRepos(t *testing.T) {
 			want  string
 		}{
 			"none":  {},
-			"clean": {repos: []md.UnmappedRepo{clean}, want: "Unmapped clean repositories in md-x: /home/user/src/ref\n"},
-			"force": {repos: []md.UnmappedRepo{clean, work, broken}, force: true, want: wantRisk},
+			"force": {repos: repos, force: true, want: want},
 		} {
 			var out bytes.Buffer
 			if err := checkUnmappedRepos(&out, "md-x", tc.repos, tc.force); err != nil {
@@ -704,15 +708,98 @@ func TestCheckUnmappedRepos(t *testing.T) {
 	})
 	t.Run("error", func(t *testing.T) {
 		t.Parallel()
-		var out bytes.Buffer
-		err := checkUnmappedRepos(&out, "md-x", []md.UnmappedRepo{clean, work, broken}, false)
-		if err == nil || !strings.Contains(err.Error(), "-force") {
-			t.Errorf("error = %v, want refusal naming -force", err)
-		}
-		if out.String() != wantRisk {
-			t.Errorf("output\n%q\nwant\n%q", out.String(), wantRisk)
+		for name, tc := range map[string]struct {
+			repos []md.UnmappedRepo
+			want  string
+		}{
+			"clean": {
+				repos: []md.UnmappedRepo{clean},
+				want: "Unmapped repositories in md-x:\n" +
+					"- /home/user/src/ref: https://example.com/ref.git, branch main tracking origin/main\n" +
+					"  md pull -unmapped ref md-x\n" +
+					"To keep a repository's work, run its md pull in a host checkout of the same repository.\n",
+			},
+			"mixed": {repos: repos, want: want},
+		} {
+			var out bytes.Buffer
+			err := checkUnmappedRepos(&out, "md-x", tc.repos, false)
+			if err == nil || !strings.Contains(err.Error(), "-f ") {
+				t.Errorf("%s: error = %v, want refusal naming -f", name, err)
+			}
+			if out.String() != tc.want {
+				t.Errorf("%s: output\n%q\nwant\n%q", name, out.String(), tc.want)
+			}
 		}
 	})
+}
+
+func TestUpdateUnmappedBranches(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	runMainTestGit(t, root, "init", "-q", "--initial-branch=main")
+	runMainTestGit(t, root, "config", "user.name", "Test")
+	runMainTestGit(t, root, "config", "user.email", "test@test")
+	g := &git.Checkout{Root: root, Logger: testLogger(t)}
+	commit := func(msg string) string {
+		runMainTestGit(t, root, "commit", "-q", "--allow-empty", "-m", msg)
+		out, err := g.RunGit(t.Context(), "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	rev := func(ref string) string {
+		out, err := g.RunGit(t.Context(), "rev-parse", "--verify", "--quiet", ref)
+		if err != nil {
+			return ""
+		}
+		return out
+	}
+	const prefix = "refs/md/containers/md-x/unmapped/foo/"
+	// fetched stands in for FetchUnmapped: it points the fetched refs at
+	// commits and describes them.
+	fetched := func(branch string, tips map[string]string, head string) *md.UnmappedFetch {
+		f := &md.UnmappedFetch{RefPrefix: prefix, Branch: branch, HEAD: head}
+		for _, b := range slices.Sorted(maps.Keys(tips)) {
+			runMainTestGit(t, root, "update-ref", prefix+"heads/"+b, tips[b])
+			f.Branches = append(f.Branches, md.FetchedBranch{BranchName: b, CommitHash: tips[b]})
+		}
+		runMainTestGit(t, root, "update-ref", prefix+"HEAD", head)
+		return f
+	}
+	base := commit("base")
+	fix := commit("fix")
+
+	var out bytes.Buffer
+	if err := updateUnmappedBranches(t.Context(), &out, g, "md-x", fetched("fix", map[string]string{"fix": fix, "main": base}, fix)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := out.String(), "md-x/fix at "+fix+"\nmd-x/main at "+base+"\n"; got != want {
+		t.Errorf("output %q, want %q", got, want)
+	}
+	if rev("refs/heads/md-x/fix") != fix || rev("refs/heads/md-x/main") != base || rev("refs/heads/md-x/detached") != "" {
+		t.Error("branches not created from the fetched refs")
+	}
+
+	// A later pull fast-forwards a branch and records a detached HEAD.
+	more := commit("more")
+	if err := updateUnmappedBranches(t.Context(), io.Discard, g, "md-x", fetched("", map[string]string{"fix": more}, more)); err != nil {
+		t.Fatal(err)
+	}
+	if rev("refs/heads/md-x/fix") != more || rev("refs/heads/md-x/detached") != more {
+		t.Error("fast-forward or detached HEAD not applied")
+	}
+
+	// A rewritten container branch must not move the local one.
+	runMainTestGit(t, root, "reset", "-q", "--hard", base)
+	rewritten := commit("rewritten")
+	err := updateUnmappedBranches(t.Context(), io.Discard, g, "md-x", fetched("fix", map[string]string{"fix": rewritten}, rewritten))
+	if err == nil {
+		t.Error("updateUnmappedBranches rewrote a branch")
+	}
+	if rev("refs/heads/md-x/fix") != more {
+		t.Error("rewritten container branch moved the local branch")
+	}
 }
 
 func TestCommitMessageTokensFromEnv(t *testing.T) {
