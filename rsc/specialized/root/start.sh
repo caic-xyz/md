@@ -532,4 +532,12 @@ fi
 start_sshd
 start_home_ownership_repair
 
-sleep infinity
+# This script is PID 1, and the kernel drops a signal to PID 1 that has no
+# handler. Without this trap, `docker stop` waits its full timeout and then
+# sends SIGKILL. Bash runs the trap only between commands, so idle in a
+# background sleep and wait on it: `wait` returns as soon as a trapped signal
+# arrives. Exiting PID 1 ends the PID namespace, which stops the background
+# services.
+trap 'exit 0' TERM INT
+sleep infinity &
+wait "$!"
