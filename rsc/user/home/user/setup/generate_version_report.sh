@@ -119,6 +119,7 @@
 
   # Android
   check_version "ADB" "adb" "version"
+  check_version "Android CLI" "android" "--version"
   ANDROID_SDK_ROOT="$HOME/.local/share/android-sdk"
   if [ -d "$ANDROID_SDK_ROOT/build-tools" ]; then
     # shellcheck disable=SC2012

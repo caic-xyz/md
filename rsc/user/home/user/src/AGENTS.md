@@ -39,7 +39,7 @@ Notable executables available in the container:
 - Containers: podman (rootless, requires -sudo for nested containers)
 - Virtualization: qemu-kvm, libvirt-clients, libguestfs-tools (guestfish, guestmount, virt-inspector)
 - Media: ffmpeg, imagemagick
-- Android: android-sdk, gradle, adb, sdkmanager
+- Android: android-sdk, android (Android CLI), gradle, adb, sdkmanager (deprecated wrapper over `android sdk`)
 - Database: sqlite3
 - Network: curl, wget, net-tools, iproute2, ping, fping, traceroute, tcptraceroute, nmap, tcpdump, dig, host, nslookup, whois, sshpass, tailscale
 - GitHub: gh

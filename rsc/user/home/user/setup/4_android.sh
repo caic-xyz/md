@@ -25,34 +25,35 @@ trap 'rm -rf "${TMPDIR}"' EXIT
 curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux_latest.zip -o "${TMPDIR}/cmdline-tools.zip"
 unzip -q "${TMPDIR}/cmdline-tools.zip" -d "${TMPDIR}"
 
-# Move cmdline-tools to proper location (sdkmanager expects this structure)
+# The android CLI locates the SDK from cmdline-tools/latest.
 mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools"
 mv "${TMPDIR}/cmdline-tools" "$ANDROID_SDK_ROOT/cmdline-tools/latest"
 chmod 755 "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin"/*
-SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-
-# Accept all licenses
-yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+# sdkmanager is now a deprecated wrapper around the android CLI, which accepts the SDK license itself.
+ANDROID=("$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/android" --sdk="$ANDROID_SDK_ROOT")
 
 echo "Determining latest SDK versions..."
-AVAILABLE_PACKAGES=$("$SDKMANAGER" --list | grep '^[[:space:]]' | awk '{print $1}')
-
-LATEST_BUILD_TOOLS=$(echo "$AVAILABLE_PACKAGES" | grep -E '^build-tools;[0-9.]+$' | sort -V | tail -n 1)
-LATEST_PLATFORM=$(echo "$AVAILABLE_PACKAGES" | grep -E '^platforms;android-[0-9]+$' | sort -V | tail -n 1)
-
+AVAILABLE_PACKAGES=$("${ANDROID[@]}" sdk list --all | awk '/^[[:space:]]/ {print $1}')
+LATEST_BUILD_TOOLS=$(awk '/^build-tools\/[0-9.]+$/' <<<"$AVAILABLE_PACKAGES" | sort -V | tail -n 1)
+LATEST_PLATFORM=$(awk '/^platforms\/android-[0-9.]+$/' <<<"$AVAILABLE_PACKAGES" | sort -V | tail -n 1)
 if [ -z "$LATEST_BUILD_TOOLS" ] || [ -z "$LATEST_PLATFORM" ]; then
-  echo "Error: Could not determine latest Android SDK versions."
+  echo "Error: Could not determine latest Android SDK versions." >&2
   exit 1
 fi
 
 echo "Selected Build Tools: $LATEST_BUILD_TOOLS"
 echo "Selected Platform: $LATEST_PLATFORM"
 
-# Install required SDK components
 SDK_PACKAGES=(
   "$LATEST_BUILD_TOOLS"
   "platform-tools"
   "$LATEST_PLATFORM"
 )
-
-"$SDKMANAGER" "${SDK_PACKAGES[@]}"
+"${ANDROID[@]}" sdk install "${SDK_PACKAGES[@]}" </dev/null
+# The android CLI exits 0 when a package is missing; each package path is its install directory.
+for pkg in "${SDK_PACKAGES[@]}"; do
+  if [ ! -d "$ANDROID_SDK_ROOT/$pkg" ]; then
+    echo "Error: $pkg was not installed." >&2
+    exit 1
+  fi
+done
