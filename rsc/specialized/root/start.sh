@@ -27,52 +27,13 @@
 
 set -euo pipefail
 
-MD_USER=user
-MD_HOME=/home/user
+# shellcheck source=SCRIPTDIR/setup/check.sh
+source /root/setup/check.sh
+
+readonly MD_USER=user
 # MD_GROUP is the account's primary group. It is resolved by ensure_account and
 # is "user" for every image md builds itself.
 MD_GROUP=
-readonly MD_USER MD_HOME
-
-log() {
-  echo "[start.sh] $*"
-}
-
-fail() {
-  echo "[start.sh] ERROR: $*" >&2
-  exit 1
-}
-
-# require_capability CAPABILITY OPTION SPEC...
-#
-# SPEC is one of cmd:NAME, file:PATH or group:NAME. Every missing requirement is
-# reported at once, naming the capability and the md option that wanted it.
-require_capability() {
-  local capability="$1" option="$2"
-  shift 2
-  local spec missing=()
-  for spec in "$@"; do
-    case "$spec" in
-    cmd:*)
-      command -v "${spec#cmd:}" >/dev/null 2>&1 || missing+=("${spec#cmd:} command")
-      ;;
-    file:*)
-      [ -e "${spec#file:}" ] || missing+=("${spec#file:}")
-      ;;
-    group:*)
-      getent group "${spec#group:}" >/dev/null 2>&1 || missing+=("group ${spec#group:}")
-      ;;
-    *)
-      fail "internal error: unknown requirement '$spec'"
-      ;;
-    esac
-  done
-  if [ "${#missing[@]}" -ne 0 ]; then
-    local joined
-    printf -v joined ', %s' "${missing[@]}"
-    fail "$capability is missing ${joined#, }, requested by $option"
-  fi
-}
 
 write_environment_var() {
   local key="$1" value="$2" tmp
@@ -94,43 +55,6 @@ remove_environment_var() {
   grep -v "^${key}=" /etc/environment >"$tmp" || true
   cat "$tmp" >/etc/environment
   rm -f "$tmp"
-}
-
-# preflight resolves SSHD_BIN and reports every missing requirement of the
-# requested capabilities before any side effect. It is the single definition of
-# the md image contract: the specialized image build runs it through --check, and
-# runtime startup runs it before preparing the container.
-preflight() {
-  SSHD_BIN=""
-  if command -v sshd >/dev/null 2>&1; then
-    SSHD_BIN="$(command -v sshd)"
-  elif [ -x /usr/sbin/sshd ]; then
-    SSHD_BIN=/usr/sbin/sshd
-  fi
-  [ -n "$SSHD_BIN" ] || fail "md startup is missing sshd, requested by md start"
-
-  require_capability "md startup" "md start" \
-    cmd:useradd cmd:groupadd cmd:usermod cmd:getent cmd:id \
-    cmd:chown cmd:chmod cmd:install cmd:awk cmd:mktemp cmd:find \
-    cmd:curl cmd:git cmd:grep cmd:groupmod cmd:head cmd:hostname cmd:passwd cmd:sleep cmd:stat cmd:su cmd:tr \
-    file:/etc/ssh/sshd_config file:/etc/ssh/ssh_host_ed25519_key \
-    "file:$MD_HOME/.ssh/authorized_keys"
-
-  if [ -n "${MD_DISPLAY:-}" ]; then
-    require_capability "the desktop capability" "md start -display (MD_DISPLAY)" \
-      cmd:Xvnc cmd:startxfce4 cmd:pgrep cmd:seq cmd:tail cmd:tee \
-      file:/root/vnc-start.sh file:/root/xvnc-monitor.sh file:/root/xfce-monitor.sh
-  fi
-
-  if [ -n "${MD_TAILSCALE:-}" ]; then
-    require_capability "the Tailscale capability" "md start -tailscale (MD_TAILSCALE)" \
-      cmd:tailscaled cmd:tailscale cmd:jq cmd:seq file:/dev/net/tun
-  fi
-
-  if [ -n "${MD_SUDO_PASSWORD:-}" ]; then
-    require_capability "the sudo capability" "md start -sudo (MD_SUDO_PASSWORD)" \
-      cmd:sudo cmd:chpasswd cmd:findmnt cmd:mount cmd:sort cmd:umount group:sudo
-  fi
 }
 
 # ensure_account provisions the fixed UID/GID 1000 account on a base image that
@@ -406,23 +330,11 @@ start_sshd() {
   fi
 }
 
-# The specialized image build runs this script with --check so that a base image
-# which cannot carry md fails its own build, naming what is missing, before any
-# container exists. Runtime starts use no argument.
-case "${1:-}" in
-"")
-  ;;
---check)
-  preflight
-  log "image satisfies the md startup contract"
-  exit 0
-  ;;
-*)
+if [ $# -ne 0 ]; then
   fail "unexpected argument '$1'"
-  ;;
-esac
+fi
 
-preflight
+preflight start
 ensure_account
 ensure_directories
 

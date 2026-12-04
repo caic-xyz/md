@@ -406,13 +406,15 @@ type WarmupOpts struct {
 	Caches []CacheMount
 	// Quiet suppresses informational output.
 	Quiet bool
-	// Force rebuilds the specialized image even when its inputs are unchanged.
+	// Force rebuilds every layer of the specialized image, reinstalling current
+	// coding agents, even when its inputs are unchanged.
 	Force bool
 }
 
-// Warmup ensures the base image is pulled and a specialized image with current
-// coding agents is built, without starting a container. Force rebuilds the
-// image even when its inputs are unchanged. Returns true if a build ran.
+// Warmup ensures the base image is pulled and a specialized image with coding
+// agents is built, without starting a container. A build reuses the agent layer
+// of an earlier build from the same base image and setup scripts; Force rebuilds
+// every layer, reinstalling current coding agents. Returns true if a build ran.
 func (c *Client) Warmup(ctx context.Context, stdout, stderr io.Writer, opts *WarmupOpts) (bool, error) {
 	c.buildMu.Lock()
 	defer c.buildMu.Unlock()
@@ -443,7 +445,7 @@ func (c *Client) Warmup(ctx context.Context, stdout, stderr io.Writer, opts *War
 		}
 		return false, nil
 	}
-	if _, err := c.buildSpecializedImage(ctx, stdout, stderr, imageName, baseImage, platform, opts.Caches, agentContainerPaths(), opts.Quiet); err != nil {
+	if _, err := c.buildSpecializedImage(ctx, stdout, stderr, imageName, baseImage, platform, opts.Caches, agentContainerPaths(), opts.Quiet, opts.Force); err != nil {
 		return false, err
 	}
 	c.invalidateImageBuildCache()
@@ -1299,6 +1301,10 @@ func resolveCaches(caches []CacheMount, home string, mountPaths []string) (activ
 }
 
 // generateDockerfile produces the Dockerfile content for a specialized image.
+//
+// The instructions up to the coding-agent install depend only on the base image
+// and rsc/specialized/, so builders reuse that layer when the SSH keys, cache
+// set, mount targets, or host owner change. That content follows the install.
 func generateDockerfile(baseImage string, active []activeCM, dirs []string, userOwner, baseDigest, contextSHA, activeKey, manifestDigest string) string {
 	var df strings.Builder
 	fmt.Fprintf(&df, "FROM %s\n", baseImage)
@@ -1306,21 +1312,25 @@ func generateDockerfile(baseImage string, active []activeCM, dirs []string, user
 	// non-root USER would run the RUN layers below, and an inherited ENTRYPOINT
 	// would run instead of the md entrypoint.
 	df.WriteString("USER root\n")
+	// The seed mirrors the image filesystem: root/ holds the entrypoint and the
+	// contract check, usr/ the setup runner and scripts, which the development
+	// account must read after the runner switches to it.
 	df.WriteString("COPY --chown=root:root --chmod=755 root/ /root/\n")
-	df.WriteString("COPY --chown=root:root ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key\n")
-	df.WriteString("COPY --chown=root:root ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ed25519_key.pub\n")
-	fmt.Fprintf(&df, "COPY --chown=%s authorized_keys /home/user/.ssh/authorized_keys\n", userOwner)
+	df.WriteString("COPY --chown=root:root --chmod=755 usr/ /usr/\n")
 	// Refuse to build an image that cannot carry md, naming what the base image
-	// is missing. preflight in start.sh owns the startup requirements; check bash
-	// first because preflight itself is a bash script.
+	// is missing. check.sh owns the startup requirements; check bash first
+	// because check.sh itself is a bash script.
 	df.WriteString("RUN command -v bash >/dev/null 2>&1 || { echo \"md: the base image is missing bash, which the md startup contract requires\" >&2; exit 1; }\n")
-	df.WriteString("RUN /root/start.sh --check\n")
+	df.WriteString("RUN /root/setup/check.sh\n")
 	// The runner provisions the fixed build-time account and its writable home.
 	// Install before injecting host-owned caches and directories; start.sh owns
 	// runtime identity mapping.
-	df.WriteString("COPY --chmod=755 root/run-user-setup.sh /usr/local/bin/md-run-user-setup\n")
-	df.WriteString("COPY root/user_setup/ /usr/local/share/md/user_setup/\n")
 	df.WriteString("RUN /usr/local/bin/md-run-user-setup\n")
+	// Each filesystem instruction after the agent install commits a layer on top
+	// of it. Rootless Podman without native overlay diff took about 16 s per such
+	// instruction on a 3.8 GB image, so copy the SSH files in one instruction and
+	// move authorized_keys into place in the RUN below.
+	df.WriteString("COPY --chown=root:root ssh_host_ed25519_key ssh_host_ed25519_key.pub authorized_keys /etc/ssh/\n")
 	for _, a := range active {
 		owner := userOwner
 		if a.cm.ReadOnly {
@@ -1341,6 +1351,9 @@ func generateDockerfile(baseImage string, active []activeCM, dirs []string, user
 	var run strings.Builder
 	run.WriteString("chmod 0600 /etc/ssh/ssh_host_ed25519_key")
 	run.WriteString(" && chmod 0644 /etc/ssh/ssh_host_ed25519_key.pub")
+	run.WriteString(" && install -d -m 0700 /home/user/.ssh")
+	run.WriteString(" && mv /etc/ssh/authorized_keys /home/user/.ssh/authorized_keys")
+	fmt.Fprintf(&run, " && chown %s /home/user/.ssh /home/user/.ssh/authorized_keys", userOwner)
 	run.WriteString(" && chmod 0400 /home/user/.ssh/authorized_keys")
 	if len(dirs) > 0 {
 		quoted := make([]string, len(dirs))
@@ -1397,18 +1410,17 @@ func readOnlyCachePaths(active []activeCM) []string {
 //     the Docker daemon-local image store, so it can resolve base images such as
 //     md-user-local that were created by `md build-image`, and the resulting
 //     image is available locally without an explicit --load export/import step.
-//     The drawback is shared BuildKit state: specialized image rebuilds write
-//     COPY cache records into the shared/default BuildKit cache. Docker may
-//     later reuse or garbage-collect them, but md cannot delete only its own
-//     records without a broad `docker builder prune`.
+//     Its shared BuildKit cache is the reuse mechanism for the coding-agent
+//     layer. Docker may garbage-collect those records, and md cannot delete
+//     only its own without a broad `docker builder prune`.
 //
 //   - A temporary buildx docker-container builder isolates BuildKit state. Docker
 //     documents docker-container builders as dedicated BuildKit containers whose
 //     state is stored separately; removing the builder without --keep-state
-//     removes that state. This avoids global cache pollution. The costs are
-//     builder creation/removal, possible BuildKit image pull/boot, and --load
-//     export/import because non-default drivers do not automatically load images
-//     into Docker's local image store.
+//     removes that state, which would discard the coding-agent layer after each
+//     build. Its other costs are builder creation/removal, possible BuildKit
+//     image pull/boot, and --load export/import because non-default drivers do
+//     not automatically load images into Docker's local image store.
 //
 //   - A docker-container builder cannot resolve images that exist only in the
 //     Docker daemon-local image store. If the generated Dockerfile says
@@ -1426,14 +1438,16 @@ func readOnlyCachePaths(active []activeCM) []string {
 //     when startup latency matters.
 //
 //   - Podman has no equivalent isolated buildx builder: `podman buildx build` is
-//     documented as an alias for `podman build`. The practical low-leak path is
-//     to disable intermediate layer caching with --layers=false and prune only
-//     dangling md specialized images selected by label.
+//     documented as an alias for `podman build`. Its default --layers=true keeps
+//     intermediate images in the local store; md relies on them to reuse the
+//     coding-agent layer, and they share their layers with the specialized
+//     images built on them.
 //
 // keysDir contains SSH host keys and authorized_keys. home resolves "~/" in
 // cache HostPaths. mountPaths lists container-side -v mount targets to
-// pre-create with user ownership.
-func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Writer, imageName, baseImage, platform string, caches []CacheMount, mountPaths []string, quiet bool) (string, error) {
+// pre-create with user ownership. noCache rebuilds every layer, including the
+// coding-agent install.
+func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Writer, imageName, baseImage, platform string, caches []CacheMount, mountPaths []string, quiet, noCache bool) (string, error) {
 	c.Logger.Log(ctx, slog.LevelDebug, "building specialized image", "image", imageName, "base", baseImage)
 	p := Platform(platform).Resolve()
 	if err := p.Validate(); err != nil {
@@ -1595,11 +1609,15 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 		return "", fmt.Errorf("writing Dockerfile: %w", err)
 	}
 
-	// Build the image. --no-cache forces all layers to rebuild (prevents stale
-	// results). We omit --pull so BuildKit won't re-pull the base (we already
-	// pulled above).
+	// Build the image. Layer reuse keeps the coding-agent install across
+	// per-launch changes; see generateDockerfile. We omit --pull so BuildKit
+	// won't re-pull the base (we already pulled above).
 	iidFile := filepath.Join(tmpDir, "iid")
-	buildArgs := []string{"build", "--no-cache", "--platform", platform, "-t", imageName, "--iidfile", filepath.ToSlash(iidFile)}
+	buildArgs := []string{"build"}
+	if noCache {
+		buildArgs = append(buildArgs, "--no-cache")
+	}
+	buildArgs = append(buildArgs, "--platform", platform, "-t", imageName, "--iidfile", filepath.ToSlash(iidFile))
 	for _, a := range active {
 		buildArgs = append(buildArgs, "--build-context", fmt.Sprintf("cache-%s=%s", a.cm.Name, filepath.ToSlash(a.hostPath)))
 	}

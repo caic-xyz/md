@@ -799,7 +799,7 @@ func TestBuildSpecializedImage(t *testing.T) { //nolint:tparallel // fakeRuntime
 		var stdout strings.Builder
 		var stderr strings.Builder
 
-		imageID, err := c.buildSpecializedImage(t.Context(), &stdout, &stderr, "md-specialized-test", "ghcr.io/caic-xyz/md-user:latest", PlatformLinuxAMD64.String(), nil, nil, false)
+		imageID, err := c.buildSpecializedImage(t.Context(), &stdout, &stderr, "md-specialized-test", "ghcr.io/caic-xyz/md-user:latest", PlatformLinuxAMD64.String(), nil, nil, false, false)
 		if err != nil {
 			t.Fatalf("buildSpecializedImage: %v", err)
 		}
@@ -817,11 +817,30 @@ func TestBuildSpecializedImage(t *testing.T) { //nolint:tparallel // fakeRuntime
 		if !strings.Contains(log, "pull --platform linux/amd64 ghcr.io/caic-xyz/md-user:latest") {
 			t.Fatalf("runtime log missing pull command:\n%s", log)
 		}
-		if !strings.Contains(log, "build --no-cache --platform linux/amd64 -t md-specialized-test") {
+		// Without --no-cache, builders reuse the coding-agent layer.
+		if !strings.Contains(log, "build --platform linux/amd64 -t md-specialized-test") {
 			t.Fatalf("runtime log missing build command:\n%s", log)
 		}
 		if strings.Contains(log, "manifest inspect") {
 			t.Fatalf("runtime log should not inspect remote manifest after pull failure:\n%s", log)
+		}
+	})
+
+	t.Run("warmup_force_rebuilds_every_layer", func(t *testing.T) { //nolint:paralleltest // fakeRuntime uses t.Setenv, which cannot run in parallel tests.
+		home := t.TempDir()
+		logPath := filepath.Join(home, "runtime.log")
+		c := newTestClient(t, home, fakeRuntime(t, logPath, true))
+		opts := &WarmupOpts{BaseImage: "ghcr.io/caic-xyz/md-user:latest", Platform: PlatformLinuxAMD64.String(), Quiet: true, Force: true}
+		if _, err := c.Warmup(t.Context(), io.Discard, io.Discard, opts); err != nil {
+			t.Fatalf("Warmup: %v", err)
+		}
+		logData, err := os.ReadFile(logPath) //nolint:gosec // path is from t.TempDir
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Force reinstalls current coding agents instead of reusing their layer.
+		if log := string(logData); !strings.Contains(log, "build --no-cache --platform linux/amd64 -t md-specialized-") {
+			t.Fatalf("runtime log missing --no-cache build:\n%s", log)
 		}
 	})
 
@@ -830,7 +849,7 @@ func TestBuildSpecializedImage(t *testing.T) { //nolint:tparallel // fakeRuntime
 		logPath := filepath.Join(home, "runtime.log")
 		c := newTestClient(t, home, fakeRuntime(t, logPath, false))
 
-		_, err := c.buildSpecializedImage(t.Context(), io.Discard, io.Discard, "md-specialized-test", "ghcr.io/caic-xyz/md-user:latest", PlatformLinuxAMD64.String(), nil, nil, false)
+		_, err := c.buildSpecializedImage(t.Context(), io.Discard, io.Discard, "md-specialized-test", "ghcr.io/caic-xyz/md-user:latest", PlatformLinuxAMD64.String(), nil, nil, false, false)
 		if err == nil {
 			t.Fatal("buildSpecializedImage succeeded, want pull failure")
 		}
@@ -852,7 +871,7 @@ func TestBuildSpecializedImage(t *testing.T) { //nolint:tparallel // fakeRuntime
 		rt.pulledBaseDigest = "ghcr.io/caic-xyz/md-user@sha256:new-base"
 		rt.remoteManifest = "sha256:new-manifest"
 
-		imageID, err := c.buildSpecializedImage(t.Context(), io.Discard, io.Discard, imageName, baseImage, PlatformLinuxAMD64.String(), nil, nil, true)
+		imageID, err := c.buildSpecializedImage(t.Context(), io.Discard, io.Discard, imageName, baseImage, PlatformLinuxAMD64.String(), nil, nil, true, false)
 		if err != nil {
 			t.Fatalf("buildSpecializedImage: %v", err)
 		}
@@ -878,7 +897,7 @@ func TestBuildSpecializedImage(t *testing.T) { //nolint:tparallel // fakeRuntime
 		rt.pulledBaseID = "sha256:new-base"
 		rt.pulledBaseDigest = "ghcr.io/caic-xyz/md-user@sha256:new-base"
 		rt.buildErr = errors.New("harness install failed")
-		_, err := c.buildSpecializedImage(t.Context(), io.Discard, io.Discard, imageName, baseImage, PlatformLinuxAMD64.String(), nil, nil, true)
+		_, err := c.buildSpecializedImage(t.Context(), io.Discard, io.Discard, imageName, baseImage, PlatformLinuxAMD64.String(), nil, nil, true, false)
 		if err == nil {
 			t.Fatal("build succeeded, want harness install failure")
 		}

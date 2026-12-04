@@ -763,27 +763,42 @@ func TestResolveCaches(t *testing.T) {
 
 func TestGenerateDockerfile(t *testing.T) {
 	t.Parallel()
-	t.Run("installs_harnesses_before_tagging", func(t *testing.T) {
+	t.Run("agent_layer_precedes_per_launch_content", func(t *testing.T) {
 		t.Parallel()
-		got := generateDockerfile("mybase:latest", nil, nil, testUserOwner, "digest", "sha", "", "")
-		check := strings.Index(got, "RUN /root/start.sh --check")
-		install := strings.Index(got, "RUN /usr/local/bin/md-run-user-setup")
-		label := strings.Index(got, "LABEL md.image_type")
-		copyRunner := strings.Index(got, "COPY --chmod=755 root/run-user-setup.sh /usr/local/bin/md-run-user-setup")
-		copyScripts := strings.Index(got, "COPY root/user_setup/ /usr/local/share/md/user_setup/")
-		if check < 0 || copyRunner <= check || copyScripts <= copyRunner || install <= copyScripts || label <= install || strings.Contains(got, "USER user\n") {
-			t.Errorf("user setup runner must run after preflight and before labeling without changing the Dockerfile user:\n%s", got)
-		}
-	})
-	t.Run("installs_before_host_owned_caches", func(t *testing.T) {
-		t.Parallel()
+		// Builders reuse the agent install only while every instruction up to it
+		// is identical, so per-launch inputs must not reach that prefix.
+		const install = "RUN /usr/local/bin/md-run-user-setup\n"
 		active := []activeCM{{cm: CacheMount{Name: "npm", ContainerPath: "/home/user/.npm"}}}
-		got := generateDockerfile("mybase:latest", active, []string{"/home/user/.local/share"}, "1001:1001", "", "", "", "")
-		install := strings.Index(got, "RUN /usr/local/bin/md-run-user-setup")
-		cache := strings.Index(got, "COPY --from=cache-npm")
-		dirs := strings.Index(got, "chown 1001:1001 /home/user/.local/share")
-		if install < 0 || cache <= install || dirs <= install {
-			t.Errorf("build-time setup must run before host-owned caches and directories:\n%s", got)
+		got := generateDockerfile("mybase:latest", active, []string{"/home/user/.local/share"}, "1001:1001", "dig", "ctx", "ckey", "mdig")
+		other := generateDockerfile("mybase:latest", nil, nil, testUserOwner, "", "", "", "")
+		i := strings.Index(got, install)
+		if i < 0 {
+			t.Fatalf("missing agent install in:\n%s", got)
+		}
+		prefix := got[:i+len(install)]
+		if !strings.HasPrefix(other, prefix) {
+			t.Errorf("agent install prefix depends on per-launch inputs:\n%s\nvs:\n%s", got, other)
+		}
+		copyRoot := strings.Index(prefix, "COPY --chown=root:root --chmod=755 root/ /root/\n")
+		copyUsr := strings.Index(prefix, "COPY --chown=root:root --chmod=755 usr/ /usr/\n")
+		check := strings.Index(prefix, "RUN /root/setup/check.sh\n")
+		if copyRoot < 0 || copyUsr < 0 || check <= copyRoot || check <= copyUsr {
+			t.Errorf("agent install must follow the seed and the contract check:\n%s", prefix)
+		}
+		if strings.Contains(got, "USER user\n") {
+			t.Errorf("user setup must not change the Dockerfile user:\n%s", got)
+		}
+		rest := got[len(prefix):]
+		for _, want := range []string{
+			"COPY --chown=root:root ssh_host_ed25519_key ssh_host_ed25519_key.pub authorized_keys /etc/ssh/\n",
+			"chown 1001:1001 /home/user/.ssh /home/user/.ssh/authorized_keys",
+			"COPY --from=cache-npm",
+			"chown 1001:1001 /home/user/.local/share",
+			"LABEL md.image_type",
+		} {
+			if !strings.Contains(rest, want) {
+				t.Errorf("%q must follow the agent install in:\n%s", want, got)
+			}
 		}
 	})
 	t.Run("no_caches_no_dirs", func(t *testing.T) {
@@ -827,7 +842,7 @@ func TestGenerateDockerfile(t *testing.T) {
 		if !strings.Contains(got, "command -v bash") {
 			t.Errorf("missing bash check in:\n%s", got)
 		}
-		if !strings.Contains(got, "RUN /root/start.sh --check\n") {
+		if !strings.Contains(got, "RUN /root/setup/check.sh\n") {
 			t.Errorf("missing contract check in:\n%s", got)
 		}
 	})

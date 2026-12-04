@@ -53,9 +53,6 @@ func newSmokeClient(t *testing.T, rt string) *Client {
 		// Force the private store for rootful Podman too, and override any
 		// storage configuration inherited from the developer's environment.
 		"CONTAINERS_STORAGE_CONF=" + filepath.Join(cfgDir, "storage.conf"),
-		// Smoke cases consume final images, never the intermediate build cache.
-		// Commit one layer per build instead of retaining every installer step.
-		"BUILDAH_LAYERS=false",
 	}
 	runtimes, err := containers.Discover(t.Context(), logger, containers.DiscoverOptions{Name: containers.RuntimeName(rt), Env: clientEnv})
 	if err != nil {
@@ -571,8 +568,8 @@ func TestSmoke(t *testing.T) {
 			baseImage := ensureImages(t, t.Context(), client)
 
 			// Share one cache-bearing specialized image across API and CLI tests.
-			// Every distinct image reinstalls agents, and rootless Podman also
-			// prepares an expensive ID mapping for it.
+			// Distinct images reuse the agent layer, but rootless Podman prepares
+			// an expensive ID mapping for each one.
 			smokeCacheSource := filepath.Join(t.TempDir(), "smoke-cache")
 			if err := os.Mkdir(smokeCacheSource, 0o700); err != nil {
 				t.Fatal(err)
@@ -1293,6 +1290,10 @@ func TestSmoke(t *testing.T) {
 				metadata := ensureSmokeFixture(t, t.Context(), client, "debian-slim-metadata",
 					smokeForeignMetadataDockerfile(metadataUID, metadataGID))
 
+				// Build the launchable image first: the host-owned build below then
+				// reuses its agent layer, and removing that build keeps the shared
+				// layers.
+				prebuildSpecializedImage(t, t.Context(), client, reduced, nil)
 				t.Run("host_owned_build_setup", func(t *testing.T) {
 					// Exercise Docker's foreign-host identity even on rootless Podman.
 					// The real setup runner must install agents before host-owned dirs
@@ -1302,7 +1303,7 @@ func TestSmoke(t *testing.T) {
 						t.Fatal(err)
 					}
 					for _, name := range []string{"authorized_keys", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"} {
-						// Build preflight checks existence; this image does not start sshd.
+						// The Dockerfile copies these; this image never starts sshd.
 						if err := os.WriteFile(filepath.Join(dir, name), []byte("build-only fixture\n"), 0o600); err != nil {
 							t.Fatal(err)
 						}
@@ -1321,11 +1322,10 @@ func TestSmoke(t *testing.T) {
 						t.Fatal(err)
 					}
 					// This build-only image has no consumer. Remove it and its unused
-					// parent layers before building the launchable foreign fixtures.
+					// parent layers before building the other foreign fixtures.
 					removeSmokeImageIfPresent(t, t.Context(), client, strings.TrimSpace(string(id)))
 				})
 
-				prebuildSpecializedImage(t, t.Context(), client, reduced, nil)
 				t.Run("reduced_image_reaches_ssh", func(t *testing.T) {
 					ct := launchSmokeContainer(t, t.Context(), client, reduced, rt+"-debian-slim", false)
 

@@ -4808,7 +4808,7 @@ func (c *Container) ensureImageLocked(ctx context.Context, stdout, stderr io.Wri
 		}
 		return id, nil
 	}
-	imageID, err := c.buildSpecializedImage(ctx, stdout, stderr, imageName, baseImage, platform, caches, agentContainerPaths(), quiet)
+	imageID, err := c.buildSpecializedImage(ctx, stdout, stderr, imageName, baseImage, platform, caches, agentContainerPaths(), quiet, false)
 	if err != nil {
 		return "", err
 	}
