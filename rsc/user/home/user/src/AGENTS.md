@@ -7,10 +7,8 @@ Specialized images install coding agents over HTTPS. Custom base images need `cu
 
 Subdirectories from the current working directory are the projects (as git repositories) the user wants to work on.
 
-The host maps these projects into the container and synchronizes only them. A repository that you clone under `~/src`
-is not mapped to the host. The host does not synchronize it, and its work is lost when the container is deleted. In
-your final reply, give the path, the branch, and the uncommitted work of each repository that you cloned or changed
-under `~/src` outside these projects.
+The host maps these projects into the container and synchronizes them. Commit your work in any repository you clone
+under `~/src`; uncommitted changes there are lost.
 
 ## Installing a missing tool
 

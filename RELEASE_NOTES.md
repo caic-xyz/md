@@ -23,3 +23,5 @@
   base image whose other account or group already holds the host UID/GID now fails its image build naming that
   entry, instead of failing at container start. Containers created by an earlier md keep the old behavior; recreate
   them to get the fix.
+- The container's `~/src/AGENTS.md` asks the agent to commit its work in repositories it clones under `~/src`, and no
+  longer asks it to list them in its final reply.
