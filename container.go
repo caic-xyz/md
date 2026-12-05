@@ -51,6 +51,13 @@ const DefaultBaseImage = "ghcr.io/caic-xyz/md-user"
 // exit status for differences and at least one difference is found.
 var ErrDiffFound = errors.New("differences found")
 
+// ErrUnmappedShallow is returned by Container.FetchUnmapped when the
+// container repository is a shallow clone whose base commit the host
+// repository lacks, so Git refused its refs. Fetching the host repository's
+// origin usually provides that commit; otherwise run git fetch --unshallow in
+// the container repository.
+var ErrUnmappedShallow = errors.New("the host lacks the base commit of the shallow container clone")
+
 const (
 	// gitDiffCommand reserves this remote exit status so Container.Diff can
 	// distinguish differences from command failures, including failures that
@@ -1994,9 +2001,10 @@ func (c *Container) UnmappedRepos(ctx context.Context) ([]UnmappedRepo, error) {
 // The fetch goes by URL over the container's SSH alias, writes no FETCH_HEAD,
 // and adds no remote or other configuration to hostRoot. It force-updates
 // these refs, since the container may rewrite history, and prunes those of
-// deleted branches. It refuses a shallow clone whose history hostRoot lacks
-// rather than making hostRoot shallow; run git fetch --unshallow in the
-// container repository first. md never deletes these refs; call
+// deleted branches. It returns [ErrUnmappedShallow] for a shallow clone
+// whose base commit hostRoot lacks rather than making hostRoot shallow;
+// fetching hostRoot's origin usually supplies that commit. md never deletes
+// these refs; call
 // [Container.RemoveUnmappedRefs] once they are no longer needed.
 //
 // containerPath must be a Git repository directly in /home/user/src, outside
@@ -2027,8 +2035,8 @@ func (c *Container) FetchUnmapped(ctx context.Context, stdout, stderr io.Writer,
 	}
 	headCommit, symref, _ := strings.Cut(head, "\n")
 	// Without --update-shallow, Git rejects the refs whose history passes a
-	// shallow root that hostRoot lacks, yet exits successfully. The HEAD check
-	// below detects that. The flag would make hostRoot shallow and cut the
+	// shallow root that hostRoot lacks, yet exits successfully. The missing
+	// HEAD below detects that. The flag would make hostRoot shallow and cut the
 	// history of its own branches.
 	args := []string{
 		"git", "fetch", "-q", "--atomic", "--prune", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
@@ -2054,8 +2062,11 @@ func (c *Container) FetchUnmapped(ctx context.Context, stdout, stderr io.Writer,
 			f.Branches = append(f.Branches, FetchedBranch{BranchName: b, CommitHash: commit})
 		}
 	}
+	if f.HEAD == "" {
+		return UnmappedFetch{}, fmt.Errorf("fetch unmapped repository %s: %w; fetch the host checkout's origin, or run git fetch --unshallow in the container repository", dir, ErrUnmappedShallow)
+	}
 	if f.HEAD != headCommit {
-		return UnmappedFetch{}, fmt.Errorf("fetch unmapped repository %s: the host did not receive HEAD %s; the container repository is a shallow clone, run git fetch --unshallow in it, or HEAD moved during the fetch", dir, headCommit)
+		return UnmappedFetch{}, fmt.Errorf("fetch unmapped repository %s: HEAD moved from %s during the fetch; retry", dir, headCommit)
 	}
 	return f, nil
 }

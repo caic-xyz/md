@@ -276,8 +276,9 @@ container. md commits the repository's pending changes, fetches it with
 `Container.FetchUnmapped`, then creates or fast-forwards the local branches
 `<container>/<branch>`, plus `<container>/detached` when the container's HEAD
 is detached. It never rewrites one of these branches or moves a checked-out
-one, and it deletes the `refs/md/` refs afterwards. A shallow container clone
-must be unshallowed first.
+one, and it deletes the `refs/md/` refs afterwards. When the container
+repository is a shallow clone whose base commit the checkout lacks, md fetches
+the checkout's default remote and retries once.
 
 ## Operating on a submodule
 

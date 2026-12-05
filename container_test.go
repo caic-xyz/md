@@ -3137,9 +3137,22 @@ func TestContainer(t *testing.T) {
 				runTestGit(t, ctx, origin, "commit", "-q", "--allow-empty", "-m", m)
 			}
 			runTestGit(t, ctx, src, "clone", "-q", "--depth=1", "file://"+filepath.ToSlash(origin), "shallow")
-			_, err := c.FetchUnmapped(ctx, io.Discard, io.Discard, "/home/user/src/shallow", host, nil)
-			if err == nil || !strings.Contains(err.Error(), "run git fetch --unshallow in it") {
-				t.Errorf("FetchUnmapped(shallow) = %v, want the unshallow advice", err)
+			shallow := filepath.Join(src, "shallow")
+			runTestGit(t, ctx, shallow, "commit", "-q", "--allow-empty", "-m", "agent")
+			if _, err := c.FetchUnmapped(ctx, io.Discard, io.Discard, "/home/user/src/shallow", host, nil); !errors.Is(err, ErrUnmappedShallow) {
+				t.Errorf("FetchUnmapped(shallow) = %v, want ErrUnmappedShallow", err)
+			}
+			if got := runTestGit(t, ctx, host, "rev-parse", "--is-shallow-repository"); got != "false" {
+				t.Errorf("host became shallow: %s", got)
+			}
+			// Fetching the clone's origin into the host supplies its base commit.
+			runTestGit(t, ctx, host, "fetch", "-q", "file://"+filepath.ToSlash(origin), "main")
+			f, err := c.FetchUnmapped(ctx, io.Discard, io.Discard, "/home/user/src/shallow", host, nil)
+			if err != nil {
+				t.Fatalf("FetchUnmapped(shallow) after fetching origin: %v", err)
+			}
+			if want := runTestGit(t, ctx, shallow, "rev-parse", "HEAD"); f.HEAD != want {
+				t.Errorf("HEAD = %s, want %s", f.HEAD, want)
 			}
 			if got := runTestGit(t, ctx, host, "rev-parse", "--is-shallow-repository"); got != "false" {
 				t.Errorf("host became shallow: %s", got)

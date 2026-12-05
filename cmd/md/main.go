@@ -1679,6 +1679,13 @@ func pullUnmapped(ctx context.Context, ct *md.Container, containerPath string, c
 		return err
 	}
 	f, err := ct.FetchUnmapped(ctx, os.Stdout, os.Stderr, containerPath, root, opts)
+	if errors.Is(err, md.ErrUnmappedShallow) {
+		// The checkout's origin usually has the shallow clone's base commit.
+		g := &git.Checkout{Root: root, Logger: ct.Logger}
+		if _, fetchErr := g.RunGit(ctx, "fetch", "-q"); fetchErr == nil {
+			f, err = ct.FetchUnmapped(ctx, os.Stdout, os.Stderr, containerPath, root, opts)
+		}
+	}
 	if err != nil {
 		// A rejected shallow fetch can leave branch refs behind.
 		_ = ct.RemoveUnmappedRefs(ctx, containerPath, root)
