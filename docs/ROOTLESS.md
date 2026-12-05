@@ -85,9 +85,11 @@ this case:
 - Map the rootless Podman host user to the image's fixed UID/GID 1000 with
   `--userns=keep-id:uid=1000,gid=1000`. Specialized image content is also owned
   by 1000:1000, so startup does not rewrite the account or repair the base home.
-  Native Linux runtimes pass the host UID/GID and repair ownership when they
-  differ. Docker Desktop on macOS/Windows keeps 1000:1000 because its file
-  sharing translates host ownership.
+  Other native Linux runtimes need the account at the host UID/GID: the
+  specialized build moves it there before installing coding agents, so their
+  containers also start without re-owning the home. Docker Desktop on
+  macOS/Windows keeps 1000:1000 because its file sharing translates host
+  ownership.
 - In `Fork`, after the fork's SSH is up and before pushing branches, restore
   every collapsed file in the home back to `user`
   (`find /home/user -xdev -uid 0 -exec chown -h user:user {} +`), gated on the

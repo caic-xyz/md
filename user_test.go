@@ -26,6 +26,7 @@ func TestUserIdentity(t *testing.T) {
 		{name: "mac_desktop", runtime: "docker", hostOS: "darwin", info: containers.Info{DockerDesktop: true}, uid: 501, gid: 20, owner: "1000:1000"},
 		{name: "windows_desktop", runtime: "docker", hostOS: "windows", info: containers.Info{DockerDesktop: true}, uid: -1, gid: -1, owner: "1000:1000"},
 		{name: "linux_docker", runtime: "docker", hostOS: "linux", uid: 1001, gid: 1002, owner: "1001:1002"},
+		{name: "linux_docker_contract_ids", runtime: "docker", hostOS: "linux", uid: 1000, gid: 1000, owner: "1000:1000"},
 		{name: "mac_remote_linux", runtime: "docker", hostOS: "darwin", uid: 501, gid: 20, owner: "501:20"},
 		{name: "linux_desktop", runtime: "docker", hostOS: "linux", info: containers.Info{DockerDesktop: true}, uid: 1001, gid: 1002, owner: "1001:1002"},
 		{name: "rootless_podman", runtime: "podman", hostOS: "linux", info: containers.Info{Rootless: true}, uid: 1001, gid: 1002, owner: "1000:1000", keepID: true},

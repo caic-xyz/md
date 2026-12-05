@@ -9,8 +9,10 @@
 # cannot fails its own build naming what is missing, before any container
 # exists. start.sh sources it for the helpers and runs the start scope.
 
+# shellcheck disable=SC2034 # start.sh and identity.sh source this file for it.
+MD_USER=user
 MD_HOME=/home/user
-readonly MD_HOME
+readonly MD_USER MD_HOME
 
 log() {
   echo "[${0##*/}] $*"

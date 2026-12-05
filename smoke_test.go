@@ -290,21 +290,51 @@ RUN apt-get update \
 // smokeForeignMetadataDockerfile adds an inherited ENTRYPOINT and a non-root
 // USER, which md resets: the base image's USER would otherwise run the build's
 // own layers and its ENTRYPOINT would run instead of the md entrypoint. Its
-// identity deliberately differs from the account md maps to the host, so this
-// fixture isolates metadata handling from the separate collision rejection.
-func smokeForeignMetadataDockerfile(uid, gid int) string {
-	appUID, appGID := 1001, 1001
-	if appUID == uid {
-		appUID++
+// `app` account deliberately differs from the account md maps to the host, so
+// this fixture isolates metadata handling from the separate collision
+// rejection, which uses the returned identity of `app`.
+func smokeForeignMetadataDockerfile(uid, gid int) (string, userIdentity) {
+	app := userIdentity{uid: 1001, gid: 1001}
+	if app.uid == uid {
+		app.uid++
 	}
-	if appGID == gid {
-		appGID++
+	if app.gid == gid {
+		app.gid++
 	}
 	return fmt.Sprintf(smokeForeignBaseDockerfile+`RUN groupadd --gid %d app && useradd --uid %d --gid %d -m -s /bin/sh app
 USER app
 ENTRYPOINT ["/bin/false"]
 CMD ["/bin/false"]
-`, appGID, appUID, appGID)
+`, app.gid, app.uid, app.gid), app
+}
+
+// buildSmokeSpecializedDockerfile builds the specialized Dockerfile for base
+// and user directly, bypassing md's identity policy, and returns the image ID
+// or the build error with its output. The image never starts sshd, so the SSH
+// files are placeholders.
+func buildSmokeSpecializedDockerfile(t *testing.T, ctx context.Context, c *Client, base string, user userIdentity, dirs []string) (string, error) {
+	dir := t.TempDir()
+	if err := extractEmbeddedTreeTo("rsc/specialized", dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"authorized_keys", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("build-only fixture\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	df := generateDockerfile(base, nil, dirs, user, "", "", "", "")
+	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(df), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	iidFile := filepath.Join(t.TempDir(), "iid")
+	if out, err := c.Runtime.Run(ctx, dir, "build", "--iidfile", filepath.ToSlash(iidFile), "."); err != nil {
+		return "", fmt.Errorf("%w\n%s", err, out)
+	}
+	id, err := os.ReadFile(iidFile) //nolint:gosec // iidFile is a test temp path.
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(id)), nil
 }
 
 // ensureSmokeFixture builds (or reuses) a fixture image from dockerfile. The tag
@@ -348,11 +378,10 @@ func newSmokeContainer(t *testing.T, ctx context.Context, c *Client, name string
 	return ct
 }
 
-// smokeContainerUser returns the UID/GID the md account ends up with inside a
-// container for this host and runtime. start.sh leaves the account at the fixed
-// contract identity when md passes no MD_HOST_UID/MD_HOST_GID, which is what md
-// does when it runs as root, and rootless Podman maps the host user onto that
-// same identity.
+// smokeContainerUser returns the UID/GID the md account has inside a container
+// for this host and runtime: the host identity, which the specialized build
+// moved the account to, or the fixed contract identity for a root host, Docker
+// Desktop, and rootless Podman, which maps the host user onto it.
 func smokeContainerUser(t *testing.T, c *Client) (uid, gid int) {
 	user, err := c.userIdentity(t.Context())
 	if err != nil {
@@ -1287,43 +1316,47 @@ func TestSmoke(t *testing.T) {
 				slim := "debian:stable-slim"
 				reduced := ensureSmokeFixture(t, t.Context(), client, "debian-slim", smokeForeignBaseDockerfile)
 				metadataUID, metadataGID := smokeContainerUser(t, client)
-				metadata := ensureSmokeFixture(t, t.Context(), client, "debian-slim-metadata",
-					smokeForeignMetadataDockerfile(metadataUID, metadataGID))
+				metadataDockerfile, app := smokeForeignMetadataDockerfile(metadataUID, metadataGID)
+				metadata := ensureSmokeFixture(t, t.Context(), client, "debian-slim-metadata", metadataDockerfile)
 
-				// Build the launchable image first: the host-owned build below then
-				// reuses its agent layer, and removing that build keeps the shared
-				// layers.
+				// Build the launchable image first: when md's identity is 1001:1001, as
+				// on CI's Docker host, the host-owned build below reuses its agent layer,
+				// and removing that build keeps the shared layers.
 				prebuildSpecializedImage(t, t.Context(), client, reduced, nil)
 				t.Run("host_owned_build_setup", func(t *testing.T) {
 					// Exercise Docker's foreign-host identity even on rootless Podman.
-					// The real setup runner must install agents before host-owned dirs
-					// make the home unwritable to the fixed build-time account.
-					dir := t.TempDir()
-					if err := extractEmbeddedTreeTo("rsc/specialized", dir); err != nil {
-						t.Fatal(err)
-					}
-					for _, name := range []string{"authorized_keys", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"} {
-						// The Dockerfile copies these; this image never starts sshd.
-						if err := os.WriteFile(filepath.Join(dir, name), []byte("build-only fixture\n"), 0o600); err != nil {
-							t.Fatal(err)
-						}
-					}
-					df := generateDockerfile(reduced, nil, []string{"/home/user/.claude", "/home/user/.local/share"},
-						"1001:1001", "", "", "", "")
-					if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(df), 0o600); err != nil {
-						t.Fatal(err)
-					}
-					iidFile := filepath.Join(t.TempDir(), "iid")
-					if out, err := client.Runtime.Run(t.Context(), dir, "build", "--iidfile", filepath.ToSlash(iidFile), "."); err != nil {
-						t.Fatalf("building with host owner 1001:1001: %v\n%s", err, out)
-					}
-					id, err := os.ReadFile(iidFile) //nolint:gosec // iidFile is a test temp path.
+					// The build moves the account to 1001:1001 before the real setup
+					// runner installs agents, and host-owned dirs follow the install.
+					id, err := buildSmokeSpecializedDockerfile(t, t.Context(), client, reduced,
+						userIdentity{uid: 1001, gid: 1001}, []string{"/home/user/.claude", "/home/user/.local/share"})
 					if err != nil {
-						t.Fatal(err)
+						t.Fatalf("building with host owner 1001:1001: %v", err)
 					}
 					// This build-only image has no consumer. Remove it and its unused
 					// parent layers before building the other foreign fixtures.
-					removeSmokeImageIfPresent(t, t.Context(), client, strings.TrimSpace(string(id)))
+					t.Cleanup(func() { removeSmokeImageIfPresent(t, context.WithoutCancel(t.Context()), client, id) })
+					// The image carries the final ownership, so startup rewrites nothing.
+					out, err := client.Runtime.Run(t.Context(), "", "run", "--rm", id, "sh", "-c",
+						"id -u user; id -g user; find /home/user -xdev \\( ! -uid 1001 -o ! -gid 1001 \\) -print")
+					if err != nil {
+						t.Fatalf("inspecting the host-owned build: %v\n%s", err, out)
+					}
+					if got, want := strings.TrimSpace(out), "1001\n1001"; got != want {
+						t.Errorf("account and home ownership = %q, want %q (paths listed are not owned by 1001:1001)", got, want)
+					}
+				})
+
+				t.Run("identity_collision", func(t *testing.T) {
+					// Mapping md's account onto an identity that another account holds
+					// would share that account's files: the build must fail naming it.
+					id, err := buildSmokeSpecializedDockerfile(t, t.Context(), client, metadata, app, nil)
+					if err == nil {
+						removeSmokeImageIfPresent(t, t.Context(), client, id)
+						t.Fatalf("building with the UID/GID of app (%s) succeeded", app.owner())
+					}
+					if want := fmt.Sprintf("md cannot map user to host UID %d: it is already used by 'app'", app.uid); !strings.Contains(err.Error(), want) {
+						t.Errorf("build error does not contain %q:\n%v", want, err)
+					}
 				})
 
 				t.Run("reduced_image_reaches_ssh", func(t *testing.T) {
@@ -1334,8 +1367,11 @@ func TestSmoke(t *testing.T) {
 					if err != nil {
 						t.Fatalf("logs: %v", err)
 					}
+					// The specialized build placed the account at md's identity, so
+					// startup only verifies it.
+					wantUID, wantGID := smokeContainerUser(t, client)
 					for _, want := range []string{
-						"using existing user account (UID/GID 1000:1000)",
+						fmt.Sprintf("using existing user account (UID/GID %d:%d)", wantUID, wantGID),
 						// The reduced image has neither Xvnc nor DBus: unrequested
 						// subsystems must be skipped, not fail startup.
 						"MD_DISPLAY not set, skipping X/VNC startup",
@@ -1357,9 +1393,6 @@ func TestSmoke(t *testing.T) {
 						}
 					}
 
-					// Docker passes the host UID/GID through, rootless Podman and a root
-					// host leave the account at the fixed contract identity.
-					wantUID, wantGID := smokeContainerUser(t, client)
 					wantOwner := fmt.Sprintf("%d:%d", wantUID, wantGID)
 					out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil,
 						"id -un; id -u; id -g; stat -c %u:%g /home/user /home/user/.ssh/authorized_keys; git --version"))
@@ -1514,15 +1547,21 @@ func TestSmokeSubmodules(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			user, err := c.userIdentity(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
 			// Mirror the per-path ownership and modes of the generated
-			// specialized Dockerfile instead of copying the context onto /.
-			df := smokeForeignBaseDockerfile + `COPY --chown=root:root --chmod=755 root/ /root/
+			// specialized Dockerfile instead of copying the context onto /. Like
+			// that build, create the account at md's identity, without agents.
+			df := smokeForeignBaseDockerfile + fmt.Sprintf(`COPY --chown=root:root --chmod=755 root/ /root/
+RUN /root/setup/identity.sh %d %d
 COPY --chown=root:root --chmod=600 ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key
 COPY --chown=root:root --chmod=644 ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ed25519_key.pub
 COPY --chmod=600 authorized_keys /home/user/.ssh/authorized_keys
 RUN mkdir -p /run/sshd
 CMD ["/root/start.sh"]
-`
+`, user.uid, user.gid)
 			if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(df), 0o600); err != nil {
 				t.Fatal(err)
 			}

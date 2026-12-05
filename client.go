@@ -1344,10 +1344,12 @@ func resolveCaches(caches []CacheMount, home string, mountPaths []string) (activ
 
 // generateDockerfile produces the Dockerfile content for a specialized image.
 //
-// The instructions up to the coding-agent install depend only on the base image
-// and rsc/specialized/, so builders reuse that layer when the SSH keys, cache
-// set, mount targets, or host owner change. That content follows the install.
-func generateDockerfile(baseImage string, active []activeCM, dirs []string, userOwner, baseDigest, contextSHA, activeKey, manifestDigest string) string {
+// The instructions up to the coding-agent install depend only on the base image,
+// rsc/specialized/, and the account identity, so builders reuse that layer when
+// the SSH keys, cache set, or mount targets change. That content follows the
+// install.
+func generateDockerfile(baseImage string, active []activeCM, dirs []string, user userIdentity, baseDigest, contextSHA, activeKey, manifestDigest string) string {
+	userOwner := user.owner()
 	var df strings.Builder
 	fmt.Fprintf(&df, "FROM %s\n", baseImage)
 	// md owns the build-time identity and the startup metadata: an inherited
@@ -1364,9 +1366,15 @@ func generateDockerfile(baseImage string, active []activeCM, dirs []string, user
 	// because check.sh itself is a bash script.
 	df.WriteString("RUN command -v bash >/dev/null 2>&1 || { echo \"md: the base image is missing bash, which the md startup contract requires\" >&2; exit 1; }\n")
 	df.WriteString("RUN /root/setup/check.sh\n")
-	// The runner provisions the fixed build-time account and its writable home.
-	// Install before injecting host-owned caches and directories; start.sh owns
-	// runtime identity mapping.
+	// Place the account and its home at md's identity once, before the agent
+	// install writes files as it. Rewriting ownership at startup would instead
+	// copy the whole home into each container's writable layer. When the
+	// identity moves, this layer duplicates the re-owned home in the image; when
+	// the base already has it, the step changes no files. The line is constant
+	// per host, so it keeps the agent layer reusable.
+	fmt.Fprintf(&df, "RUN /root/setup/identity.sh %d %d\n", user.uid, user.gid)
+	// Install before injecting host-owned caches and directories, which can make
+	// the home unwritable to the account.
 	df.WriteString("RUN /usr/local/bin/md-run-user-setup\n")
 	// Each filesystem instruction after the agent install commits a layer on top
 	// of it. Rootless Podman without native overlay diff took about 16 s per such
@@ -1507,7 +1515,6 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 	if err != nil {
 		return "", err
 	}
-	userOwner := user.owner()
 	// References without an explicit registry are ambiguous: they may name a
 	// local image tag or a Docker Hub repository. Prefer an existing local
 	// image; otherwise pull from the default registry.
@@ -1578,7 +1585,7 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 		manifestDigest, _ = c.cachedRemoteManifestDigest(ctx, baseImage, arch)
 	}
 
-	contextSHA, err := keysSHA(c.keysDir, userOwner)
+	contextSHA, err := keysSHA(c.keysDir, user.owner())
 	if err != nil {
 		return "", fmt.Errorf("computing keys SHA: %w", err)
 	}
@@ -1644,7 +1651,7 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 		return "", err
 	}
 
-	df := generateDockerfile(baseImage, active, dirs, userOwner, baseDigest, contextSHA, activeKey, manifestDigest)
+	df := generateDockerfile(baseImage, active, dirs, user, baseDigest, contextSHA, activeKey, manifestDigest)
 	c.Logger.Log(ctx, slog.LevelDebug, "generated Dockerfile", "content", df)
 
 	if err := os.WriteFile(filepath.Join(contextDir, "Dockerfile"), []byte(df), 0o644); err != nil { //nolint:gosec // Dockerfile is ephemeral, world-readable is fine

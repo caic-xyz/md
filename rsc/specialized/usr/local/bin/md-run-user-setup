@@ -11,28 +11,21 @@ if [[ $# -ne 0 ]]; then
   exit 1
 fi
 
-# Provision the fixed build-time account before switching users.
-if [[ $(id -u) -eq 0 ]] && ! id -u user >/dev/null 2>&1; then
-  groupadd --gid 1000 user
-  useradd --uid 1000 --gid 1000 --home-dir /home/user --shell /bin/bash --create-home user
-fi
-
-# The current image contract uses UID 1000. Resolve its name and home from
-# passwd so changing either does not require changing the Dockerfile.
-entry="$(getent passwd 1000)" || {
-  echo 'md: specialized image is missing its UID 1000 development account' >&2
+# The build's preceding identity step placed the account at md's UID/GID.
+entry="$(getent passwd user)" || {
+  echo 'md: specialized image is missing its user development account' >&2
   exit 1
 }
-IFS=: read -r account _ _ _ _ account_home _ <<<"$entry"
-if [[ -z "$account" || -z "$account_home" ]]; then
-  echo 'md: specialized image has an invalid UID 1000 development account' >&2
+IFS=: read -r _ _ account_uid _ _ account_home _ <<<"$entry"
+if [[ -z "$account_uid" || -z "$account_home" ]]; then
+  echo 'md: specialized image has an invalid user development account' >&2
   exit 1
 fi
 
 if [[ $(id -u) -eq 0 ]]; then
-  exec su -s /bin/bash -c /usr/local/bin/md-run-user-setup "$account"
+  exec su -s /bin/bash -c /usr/local/bin/md-run-user-setup user
 fi
-if [[ $(id -u) -ne 1000 ]]; then
+if [[ $(id -u) -ne $account_uid ]]; then
   echo 'md: user setup did not switch to the development account' >&2
   exit 1
 fi

@@ -13,7 +13,8 @@
 # required or requested through an md option (an MD_* environment variable or a
 # device md passes through):
 #
-#   always      sshd, the md SSH key, the fixed UID/GID 1000 "user" account
+#   always      sshd, the md SSH key, the "user" account at the UID/GID md
+#               requested, which the specialized build placed
 #   -display    Xvnc + XFCE (MD_DISPLAY)
 #   -tailscale  tailscaled, tailscale, jq, /dev/net/tun (MD_TAILSCALE)
 #   -sudo       sudo and password tooling (MD_SUDO_PASSWORD)
@@ -30,9 +31,7 @@ set -euo pipefail
 # shellcheck source=SCRIPTDIR/setup/check.sh
 source /root/setup/check.sh
 
-readonly MD_USER=user
-# MD_GROUP is the account's primary group. It is resolved by ensure_account and
-# is "user" for every image md builds itself.
+# MD_GROUP is the account's primary group, resolved by verify_account.
 MD_GROUP=
 
 write_environment_var() {
@@ -57,34 +56,19 @@ remove_environment_var() {
   rm -f "$tmp"
 }
 
-# ensure_account provisions the fixed UID/GID 1000 account on a base image that
-# does not have it, and resolves the primary group used for the home directory.
-# Idempotent: an existing account is left untouched.
-ensure_account() {
-  if id -u "$MD_USER" >/dev/null 2>&1; then
-    MD_GROUP="$(id -gn "$MD_USER")"
-    log "using existing $MD_USER account (UID/GID $(id -u "$MD_USER"):$(id -g "$MD_USER"))"
-    return
+# verify_account verifies that the specialized build placed the account at the
+# UID/GID md requested in MD_HOST_UID/MD_HOST_GID, and resolves its primary
+# group. The build owns the account and its home ownership; rewriting them here
+# would copy every re-owned file into the container's writable layer.
+verify_account() {
+  local uid gid
+  uid="$(id -u "$MD_USER" 2>/dev/null)" || fail "the specialized image has no $MD_USER account"
+  gid="$(id -g "$MD_USER")"
+  if [ "$uid:$gid" != "${MD_HOST_UID:-}:${MD_HOST_GID:-}" ]; then
+    fail "md requested UID/GID ${MD_HOST_UID:-unset}:${MD_HOST_GID:-unset} for $MD_USER, but the image has $uid:$gid; start a new container so md builds its image for this host"
   fi
-  if getent passwd 1000 >/dev/null 2>&1; then
-    fail "md startup cannot create the $MD_USER account: UID 1000 is already used by '$(id -nu 1000)'"
-  fi
-  if getent group 1000 >/dev/null 2>&1; then
-    local gid_owner
-    gid_owner="$(getent group 1000 | awk -F: '{print $1}')"
-    fail "md startup cannot create the $MD_USER group: GID 1000 is already used by '$gid_owner'"
-  fi
-  local current_gid
-  current_gid="$(getent group "$MD_USER" | awk -F: '{print $3}' || true)"
-  if [ -z "$current_gid" ]; then
-    groupadd --gid 1000 "$MD_USER" || fail "md startup cannot create the $MD_USER group with GID 1000"
-  elif [ "$current_gid" != 1000 ]; then
-    groupmod --gid 1000 "$MD_USER" || fail "md startup cannot move the $MD_USER group to GID 1000"
-  fi
-  useradd --uid 1000 --gid 1000 --home-dir "$MD_HOME" --shell /bin/bash --create-home "$MD_USER" ||
-    fail "md startup cannot create the $MD_USER account with UID 1000"
-  MD_GROUP="$MD_USER"
-  log "created the $MD_USER account (UID/GID 1000)"
+  MD_GROUP="$(id -gn "$MD_USER")"
+  log "using existing $MD_USER account (UID/GID $uid:$gid)"
 }
 
 # ensure_directories creates the directories md relies on, idempotently.
@@ -92,121 +76,6 @@ ensure_directories() {
   install -d -m 0755 /run/md
   install -d -m 0755 -o "$MD_USER" -g "$MD_GROUP" "$MD_HOME"
   install -d -m 0700 -o "$MD_USER" -g "$MD_GROUP" "$MD_HOME/.ssh"
-}
-
-rewrite_user_identity() {
-  local target_uid="$1"
-  local target_gid="$2"
-  local tmp
-
-  # usermod -u/-g rewrites matching files under /home/user synchronously.
-  # Update the account database directly so SSH can start before the broad
-  # ownership repair runs in the background.
-  tmp="$(mktemp)"
-  if ! awk -F: -v OFS=: -v uid="$target_uid" -v gid="$target_gid" -v name="$MD_USER" '
-		$1 == name {
-			$3 = uid
-			$4 = gid
-			found = 1
-		}
-		{ print }
-		END {
-			if (found != 1) {
-				exit 1
-			}
-		}
-	' /etc/passwd >"$tmp"; then
-    rm -f "$tmp"
-    fail "the $MD_USER account is missing from /etc/passwd"
-  fi
-  cat "$tmp" >/etc/passwd
-  rm -f "$tmp"
-
-  tmp="$(mktemp)"
-  if ! awk -F: -v OFS=: -v gid="$target_gid" -v name="$MD_GROUP" '
-		$1 == name {
-			$3 = gid
-			found = 1
-		}
-		{ print }
-		END {
-			if (found != 1) {
-				exit 1
-			}
-		}
-	' /etc/group >"$tmp"; then
-    rm -f "$tmp"
-    fail "the $MD_GROUP group is missing from /etc/group"
-  fi
-  cat "$tmp" >/etc/group
-  rm -f "$tmp"
-}
-
-configure_host_user_id() {
-  local target_uid="${MD_HOST_UID:-}"
-  local target_gid="${MD_HOST_GID:-}"
-  case "$target_uid" in
-  "" | *[!0-9]*)
-    return
-    ;;
-  esac
-  case "$target_gid" in
-  "" | *[!0-9]*)
-    return
-    ;;
-  esac
-  if [ "$target_uid" = 0 ] || [ "$target_gid" = 0 ]; then
-    return
-  fi
-
-  local old_uid old_gid
-  old_uid="$(id -u "$MD_USER")"
-  old_gid="$(id -g "$MD_USER")"
-  local uid_owner gid_owner
-  uid_owner="$(awk -F: -v id="$target_uid" -v name="$MD_USER" '$3 == id && $1 != name { print $1; exit }' /etc/passwd)"
-  gid_owner="$(awk -F: -v id="$target_gid" -v name="$MD_GROUP" '$3 == id && $1 != name { print $1; exit }' /etc/group)"
-  if [ -n "$uid_owner" ]; then
-    fail "md startup cannot map $MD_USER to requested host UID $target_uid: it is already used by '$uid_owner'"
-  fi
-  if [ -n "$gid_owner" ]; then
-    fail "md startup cannot map $MD_GROUP to requested host GID $target_gid: it is already used by '$gid_owner'"
-  fi
-  if [ "$target_uid" = "$old_uid" ] && [ "$target_gid" = "$old_gid" ]; then
-    log "$MD_USER account already has requested host UID/GID $target_uid:$target_gid"
-    return
-  fi
-  log "changing $MD_USER account identity from $old_uid:$old_gid to requested host UID/GID $target_uid:$target_gid"
-  rewrite_user_identity "$target_uid" "$target_gid"
-  for path in "$MD_HOME" "$MD_HOME/.ssh" "$MD_HOME/.ssh/authorized_keys"; do
-    if [ -e "$path" ] || [ -L "$path" ]; then
-      chown -h "$MD_USER:$MD_GROUP" "$path"
-    fi
-  done
-  HOME_REPAIR_OLD_UID="$old_uid"
-  HOME_REPAIR_OLD_GID="$old_gid"
-}
-
-repair_home_ownership() {
-  local old_uid="$1"
-  local old_gid="$2"
-  local -a repair=(
-    find "$MD_HOME" -xdev \( -uid "$old_uid" -o -gid "$old_gid" \) -exec chown -h "$MD_USER:$MD_GROUP" {} +
-  )
-  if command -v nice >/dev/null 2>&1; then
-    repair=(nice -n 19 "${repair[@]}")
-  fi
-  if ! "${repair[@]}"; then
-    log "WARNING: background $MD_HOME ownership repair failed"
-  fi
-}
-
-start_home_ownership_repair() {
-  local old_uid="${HOME_REPAIR_OLD_UID:-}"
-  local old_gid="${HOME_REPAIR_OLD_GID:-}"
-  if [ -z "$old_uid" ] || [ -z "$old_gid" ]; then
-    return
-  fi
-  repair_home_ownership "$old_uid" "$old_gid" &
 }
 
 # join_device_group GID NAME grants $MD_USER access to a device owned by GID,
@@ -335,13 +204,11 @@ if [ $# -ne 0 ]; then
 fi
 
 preflight start
-ensure_account
+verify_account
 ensure_directories
 
 # Generate dynamic motd with hostname
 echo "Connected to $(hostname)" >/etc/motd
-
-configure_host_user_id
 
 # If /dev/kvm exists, update the kvm group GID to match the host.
 # In rootless Docker, device GIDs map to the overflow GID (65534) and groupmod
@@ -442,7 +309,6 @@ fi
 
 # Start SSH server (after VNC so DISPLAY is available)
 start_sshd
-start_home_ownership_repair
 
 # This script is PID 1, and the kernel drops a signal to PID 1 that has no
 # handler. Without this trap, `docker stop` waits its full timeout and then

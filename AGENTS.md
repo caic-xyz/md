@@ -75,11 +75,11 @@ builds that `-short` skips; `-short` therefore still needs registry and Debian p
 - **`md-user-local`** — user image built locally from `rsc/user/Dockerfile` on top of `md-root-local` via `md build-image` (second step). Used as base when `-image md-user-local` is passed. `md build-image --platform` can build it for `linux/amd64` or `linux/arm64`; the local tag is overwritten by the requested platform build.
 - **`ghcr.io/caic-xyz/md-root:latest`** — remote root image with system packages. Rebuilt infrequently (when root setup scripts change). Built by `docker-build-root.yml`.
 - **`ghcr.io/caic-xyz/md-user:latest`** (default) or any `-image`/`-tag` variant — remote user image with Go, Node, Rust, etc. Rebuilt weekly. Built by `docker-build-user.yml` on top of `md-root`.
-- **`md-specialized-<hash>`** — specialized per-user image built on top of the chosen base via a generated Dockerfile + `docker build`. A Dockerfile is created at runtime with `COPY --chown` for SSH keys, a recursive copy of the embedded `rsc/specialized/` seed, and `COPY --from=<named-context> --chown` for cache directories. Docker-owned content uses the numeric host UID/GID so it matches `user` after startup rewrites the account. Docker Desktop on macOS/Windows keeps UID/GID 1000 because file sharing translates ownership. Rootless Podman also keeps the image's UID/GID 1000 and maps the host user there with `--userns=keep-id:uid=1000,gid=1000`, avoiding a recursive copy-up of the large home directory. Images are built with `--build-context cache-<name>=<hostpath>` and builder layer reuse. The Dockerfile runs the startup-contract check and the coding-agent install before any per-launch content (SSH keys, caches, mount targets, labels), so a rebuild for a cache, key, or owner change reuses the installed agents. Agents are reinstalled only when the base image or the embedded `rsc/specialized/` seed changes, when a library caller sets `WarmupOpts.Force` (built with `--no-cache`), or after the builder cache is pruned (`md prune` / `docker builder prune`). This approach was chosen over `docker create`/`cp`/`commit` (slower: `docker cp` uses API round-trips vs COPY's storage-driver-level tar streaming, and requires starting the container for permission fixes) and over a static Dockerfile (cannot adapt to dynamic cache sets). Built automatically by `md start` and `md run` when needed. The image name includes a 32-hex-char hash of (base image, active cache key, platform) so that different base images, cache sets, or CPU architectures get distinct images without clobbering each other. Computed by `userImageName()` in `client.go`.
+- **`md-specialized-<hash>`** — specialized per-user image built on top of the chosen base via a generated Dockerfile + `docker build`. A Dockerfile is created at runtime with `COPY --chown` for SSH keys, a recursive copy of the embedded `rsc/specialized/` seed, and `COPY --from=<named-context> --chown` for cache directories. `RUN /root/setup/identity.sh <uid> <gid>` places `user` at md's identity before the agent install, and md-owned content uses that identity, so startup rewrites nothing and containers do not copy the home into their writable layer. On native Linux Docker and rootful Podman the identity is the host UID/GID; when it differs from the base account's, that layer duplicates the re-owned home, so such an image is larger by the base home's size. Docker Desktop on macOS/Windows keeps UID/GID 1000 because file sharing translates ownership. Rootless Podman also keeps the image's UID/GID 1000 and maps the host user there with `--userns=keep-id:uid=1000,gid=1000`. A root host keeps 1000. Images are built with `--build-context cache-<name>=<hostpath>` and builder layer reuse. The Dockerfile runs the startup-contract check and the coding-agent install before any per-launch content (SSH keys, caches, mount targets, labels), so a rebuild for a cache or key change reuses the installed agents; an owner change reinstalls them. Agents are reinstalled only when the base image, the embedded `rsc/specialized/` seed, or the target user owner changes, when a library caller sets `WarmupOpts.Force` (built with `--no-cache`), or after the builder cache is pruned (`md prune` / `docker builder prune`). This approach was chosen over `docker create`/`cp`/`commit` (slower: `docker cp` uses API round-trips vs COPY's storage-driver-level tar streaming, and requires starting the container for permission fixes) and over a static Dockerfile (cannot adapt to dynamic cache sets). Built automatically by `md start` and `md run` when needed. The image name includes a 32-hex-char hash of (base image, active cache key, platform) so that different base images, cache sets, or CPU architectures get distinct images without clobbering each other. Computed by `userImageName()` in `client.go`.
 
 ### When the user image is rebuilt
 
-`currentImageID` (`client.go`) returns the verified immutable image ID, or an empty ID (triggering a rebuild) when the image is missing or any of the following change. A rebuild reruns only the layers after the first changed input; triggers 3 and 4 keep the coding-agent layer unless `start.sh` or `rsc/specialized/setup/` changed:
+`currentImageID` (`client.go`) returns the verified immutable image ID, or an empty ID (triggering a rebuild) when the image is missing or any of the following change. A rebuild reruns only the layers after the first changed input: trigger 4 and an SSH key change keep the coding-agent layer, while a change to the embedded `rsc/specialized/` seed or the target user owner (both in trigger 3) reinstalls agents:
 1. `md.base_digest` label missing/empty, or differs from the current base image digest.
 2. For remote base images: registry has a newer version than the local copy.
 3. `md.context_sha` label differs from the SHA of the SSH keys, embedded `rsc/specialized/` seed, or target user owner.
@@ -180,10 +180,11 @@ https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/common/p
 `rsc/specialized/root/start.sh` treats every subsystem beyond SSH as a capability instead of assuming the
 bundled image's packages exist. A capability is either:
 
-- **always required**: sshd, the md SSH key, and the fixed UID/GID 1000 `user` account. `ensure_account`
-  provisions the account when UID/GID 1000 are free and fails clearly when they are taken; `ensure_directories`
-  creates the directories md relies on. Other runtimes additionally map `user` to the host UID/GID; that identity must not already belong to a different base-image account or group, which startup rejects
-  rather than creating an ambiguous shared identity. Both setup steps are idempotent.
+- **always required**: sshd, the md SSH key, and the `user` account at the UID/GID md passes in
+  `MD_HOST_UID`/`MD_HOST_GID`. The specialized build owns the account: `verify_account` only checks that the
+  image placed it at that identity and fails otherwise, and `ensure_directories` idempotently creates the
+  directories md relies on. Startup never rewrites the account or home ownership: on overlay storage, each
+  re-owned file would be copied whole into the container's writable layer.
 - **requested by an md option**: `-display` (`MD_DISPLAY`), `-tailscale` (`MD_TAILSCALE`), `-sudo`
   (`MD_SUDO_PASSWORD`), `-usb` (`/dev/bus/usb`, serial adapters), and `/dev/kvm`.
 - **optional**: DBus, which is skipped when `dbus-launch` is absent.
@@ -196,7 +197,7 @@ startup steps: do not assume a bundled-image dependency exists, and add new requ
 
 `preflight` in `rsc/specialized/root/setup/check.sh` defines the startup capabilities an image must provide. Beyond the md-owned files the specialized build
 copies in, a conforming base image provides bash, the POSIX userland `start.sh` drives (including the `passwd`
-tooling that provisions the account), `curl` with a CA trust store for HTTPS coding-agent installation,
+tooling the build uses to provision the account), `curl` with a CA trust store for HTTPS coding-agent installation,
 `git` for md's post-SSH provisioning,
 sshd with `/etc/ssh/sshd_config`, `su` to run the numbered `rsc/specialized/usr/local/share/md/user_setup/` scripts as the
 development account, and the packages each requested capability needs. The reduced `debian:stable-slim` fixture
@@ -215,12 +216,13 @@ The generated specialized Dockerfile enforces that contract without restating it
 - md owns the content it copies in numerically: the host UID/GID, or the fixed 1000:1000 contract identity when md
   runs as root, uses Docker Desktop on macOS/Windows, or uses rootless Podman.
   `user.go` resolves one identity policy for image ownership, startup, and namespace arguments.
-  The specialized build creates `user` when the base lacks it, then runs `/usr/local/bin/md-run-user-setup` to install coding agents under that account. The
-  runner provisions the fixed account when it is absent, resolves the account name and home from UID 1000,
-  and executes the numbered user setup scripts in order.
-  The build installs agents before injecting host-owned caches and
-  directories. This keeps setup writable when the host UID/GID differs from 1000; startup maps the installed files
-  to the runtime identity.
+  `RUN /root/setup/identity.sh <uid> <gid>` runs after the contract check: it creates `user` at that identity when
+  the base lacks it, moves the account, its primary group, and its home's ownership there when they differ, and
+  changes nothing when the account already has it. It fails the build, naming the account or group, when another
+  base-image entry already holds that UID or GID, rather than creating an ambiguous shared identity.
+  The build then runs `/usr/local/bin/md-run-user-setup`, which resolves `user`'s UID and home and executes the
+  numbered user setup scripts in order as `user`, so agent files get the final owner. The build installs agents before injecting host-owned caches and directories, which
+  can make the home unwritable to the account.
 
 ## For End Users: Remote GUI Access
 
@@ -322,6 +324,7 @@ Autogenerated from first-line comments. Run scripts/update_agents_file_index.py 
 - `rsc/root/root/setup/7_podman.sh`: Configure Podman for rootless container-in-container support.
 - `rsc/root/usr/local/bin/measure_exec.sh`: Wrapper script to measure execution time of a command and log it to a markdown table.
 - `rsc/specialized/root/setup/check.sh`: Check the md startup contract; the specialized build runs it and start.sh sources it.
+- `rsc/specialized/root/setup/identity.sh`: Place the development account at md's container UID/GID; the specialized build runs it once.
 - `rsc/specialized/root/start.sh`: Container entrypoint: md runs this as root to prepare the container, then idles.
 - `rsc/specialized/root/tailscale-up.sh`: Log tailscaled in with the pre-authorized key in TAILSCALE_AUTHKEY.
 - `rsc/specialized/root/vnc-start.sh`: Start Xvnc and XFCE - runs synchronously during container startup.

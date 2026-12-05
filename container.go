@@ -80,12 +80,14 @@ const (
 	containerHomeDir = "/home/user"
 	// The image builds user as the conventional first regular Linux account at
 	// 1000:1000. Rootless Podman maps the host user to this container identity;
-	// these values are independent of the host user's UID and GID.
+	// these values are independent of the host user's UID and GID. Other
+	// runtimes that match the host identity move the account in the specialized
+	// build; see resolveUserIdentity.
 	containerUserUID = 1000
 	containerUserGID = 1000
 
-	// Runtime images can contain large repos/caches under /home/user/src;
-	// start.sh may need to repair ownership before SSH is ready.
+	// start.sh starts sshd last, after the requested capabilities such as the
+	// desktop and Tailscale.
 	containerSSHReadyTimeout        = 2 * time.Minute
 	containerSSHCommandRetryTimeout = 30 * time.Second
 

@@ -15,3 +15,11 @@
   to any existing `GIT_SSH_COMMAND` or defaulting to `ssh`, which takes precedence over `GIT_SSH` and
   `core.sshCommand`). The `-control-master` socket path stays within macOS's 104-byte Unix domain socket path limit
   under long `TMPDIR` values or container names.
+- Native Linux Docker and rootful Podman hosts whose UID/GID is not 1000 no longer copy the image's home into every
+  container: the specialized image build moves `user` to the host UID/GID once, before installing coding agents,
+  instead of container startup re-owning the home. New containers start with a small writable layer, and `md fork`
+  and container removal no longer copy or delete gigabytes. On such hosts the specialized image is larger by the
+  base image's home size, its first build takes longer, and changing the host UID/GID reinstalls coding agents. A
+  base image whose other account or group already holds the host UID/GID now fails its image build naming that
+  entry, instead of failing at container start. Containers created by an earlier md keep the old behavior; recreate
+  them to get the fix.

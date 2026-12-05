@@ -18,7 +18,7 @@ import (
 	"testing"
 )
 
-const testUserOwner = "1001:1001"
+var testUser = userIdentity{uid: 1001, gid: 1001}
 
 func TestFormatBytes(t *testing.T) {
 	t.Parallel()
@@ -293,11 +293,11 @@ func TestKeysSHA(t *testing.T) {
 	t.Run("deterministic", func(t *testing.T) {
 		t.Parallel()
 		keysDir := writeTestKeys(t)
-		got1, err := keysSHA(keysDir, testUserOwner)
+		got1, err := keysSHA(keysDir, testUser.owner())
 		if err != nil {
 			t.Fatal(err)
 		}
-		got2, err := keysSHA(keysDir, testUserOwner)
+		got2, err := keysSHA(keysDir, testUser.owner())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -309,14 +309,14 @@ func TestKeysSHA(t *testing.T) {
 	t.Run("changes_with_keys", func(t *testing.T) {
 		t.Parallel()
 		keysDir := writeTestKeys(t)
-		sha1, err := keysSHA(keysDir, testUserOwner)
+		sha1, err := keysSHA(keysDir, testUser.owner())
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(keysDir, "authorized_keys"), []byte("different"), 0o644); err != nil { //nolint:gosec // test data
 			t.Fatal(err)
 		}
-		sha2, err := keysSHA(keysDir, testUserOwner)
+		sha2, err := keysSHA(keysDir, testUser.owner())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -769,8 +769,8 @@ func TestGenerateDockerfile(t *testing.T) {
 		// is identical, so per-launch inputs must not reach that prefix.
 		const install = "RUN /usr/local/bin/md-run-user-setup\n"
 		active := []activeCM{{cm: CacheMount{Name: "npm", ContainerPath: "/home/user/.npm"}}}
-		got := generateDockerfile("mybase:latest", active, []string{"/home/user/.local/share"}, "1001:1001", "dig", "ctx", "ckey", "mdig")
-		other := generateDockerfile("mybase:latest", nil, nil, testUserOwner, "", "", "", "")
+		got := generateDockerfile("mybase:latest", active, []string{"/home/user/.local/share"}, testUser, "dig", "ctx", "ckey", "mdig")
+		other := generateDockerfile("mybase:latest", nil, nil, testUser, "", "", "", "")
 		i := strings.Index(got, install)
 		if i < 0 {
 			t.Fatalf("missing agent install in:\n%s", got)
@@ -801,9 +801,21 @@ func TestGenerateDockerfile(t *testing.T) {
 			}
 		}
 	})
+	t.Run("identity_step", func(t *testing.T) {
+		t.Parallel()
+		// The account reaches md's identity before the agent install so agent
+		// files are written with the final owner, after the contract check.
+		got := generateDockerfile("mybase:latest", nil, nil, userIdentity{uid: 1001, gid: 1002}, "", "", "", "")
+		step := strings.Index(got, "RUN /root/setup/identity.sh 1001 1002\n")
+		check := strings.Index(got, "RUN /root/setup/check.sh\n")
+		install := strings.Index(got, "RUN /usr/local/bin/md-run-user-setup\n")
+		if step < 0 || check < 0 || step < check || step > install {
+			t.Errorf("identity step must run between the contract check and the agent install:\n%s", got)
+		}
+	})
 	t.Run("no_caches_no_dirs", func(t *testing.T) {
 		t.Parallel()
-		got := generateDockerfile("mybase:latest", nil, nil, testUserOwner, "sha256:abc", "ctxsha", "", "")
+		got := generateDockerfile("mybase:latest", nil, nil, testUser, "sha256:abc", "ctxsha", "", "")
 		if !strings.Contains(got, "FROM mybase:latest\n") {
 			t.Error("missing FROM line")
 		}
@@ -826,7 +838,7 @@ func TestGenerateDockerfile(t *testing.T) {
 
 	t.Run("owns_startup_metadata", func(t *testing.T) {
 		t.Parallel()
-		got := generateDockerfile("mybase:latest", nil, nil, testUserOwner, "", "", "", "")
+		got := generateDockerfile("mybase:latest", nil, nil, testUser, "", "", "", "")
 		// The base image's USER must not run the layers below it, and its
 		// ENTRYPOINT must not run instead of the md entrypoint.
 		if !strings.Contains(got, "USER root\n") {
@@ -852,7 +864,7 @@ func TestGenerateDockerfile(t *testing.T) {
 		active := []activeCM{{
 			cm: CacheMount{Name: "go-mod", ContainerPath: "/home/user/go/pkg/mod"},
 		}}
-		got := generateDockerfile("base:v1", active, []string{"/home/user/go/pkg/mod"}, testUserOwner, "", "", "cachekey", "")
+		got := generateDockerfile("base:v1", active, []string{"/home/user/go/pkg/mod"}, testUser, "", "", "cachekey", "")
 		if !strings.Contains(got, `COPY --from=cache-go-mod --chown=1001:1001 [".", "/home/user/go/pkg/mod/"]`) {
 			t.Errorf("missing recursive COPY in:\n%s", got)
 		}
@@ -866,7 +878,7 @@ func TestGenerateDockerfile(t *testing.T) {
 		active := []activeCM{{
 			cm: CacheMount{Name: "go-mod", ContainerPath: "/home/user/go/pkg/mod", ReadOnly: true},
 		}}
-		got := generateDockerfile("base:v1", active, []string{"/home/user/go/pkg/mod"}, testUserOwner, "", "", "cachekey", "")
+		got := generateDockerfile("base:v1", active, []string{"/home/user/go/pkg/mod"}, testUser, "", "", "cachekey", "")
 		if !strings.Contains(got, `COPY --from=cache-go-mod --chown=root:root [".", "/home/user/go/pkg/mod/"]`) {
 			t.Errorf("missing read-only recursive COPY in:\n%s", got)
 		}
@@ -881,7 +893,7 @@ func TestGenerateDockerfile(t *testing.T) {
 			cm:    CacheMount{Name: "android-keys", ContainerPath: "/home/user/.android"},
 			files: []string{"debug.keystore", "adbkey"},
 		}}
-		got := generateDockerfile("base:v1", active, nil, testUserOwner, "", "", "", "")
+		got := generateDockerfile("base:v1", active, nil, testUser, "", "", "", "")
 		if !strings.Contains(got, `COPY --from=cache-android-keys --chown=1001:1001 ["debug.keystore", "/home/user/.android/"]`) {
 			t.Errorf("missing shallow COPY for debug.keystore in:\n%s", got)
 		}
@@ -896,7 +908,7 @@ func TestGenerateDockerfile(t *testing.T) {
 			cm:    CacheMount{Name: "android-keys", ContainerPath: "/home/user/.android", ReadOnly: true},
 			files: []string{"debug.keystore"},
 		}}
-		got := generateDockerfile("base:v1", active, []string{"/home/user/.android"}, testUserOwner, "", "", "", "")
+		got := generateDockerfile("base:v1", active, []string{"/home/user/.android"}, testUser, "", "", "", "")
 		if !strings.Contains(got, `COPY --from=cache-android-keys --chown=root:root ["debug.keystore", "/home/user/.android/"]`) {
 			t.Errorf("missing read-only shallow COPY in:\n%s", got)
 		}
@@ -911,7 +923,7 @@ func TestGenerateDockerfile(t *testing.T) {
 			cm:    CacheMount{Name: "keys", ContainerPath: "/home/user/.keys"},
 			files: []string{"my key.pem"},
 		}}
-		got := generateDockerfile("base:v1", active, nil, testUserOwner, "", "", "", "")
+		got := generateDockerfile("base:v1", active, nil, testUser, "", "", "", "")
 		// JSON form should properly quote the filename.
 		if !strings.Contains(got, `"my key.pem"`) {
 			t.Errorf("filename with spaces not properly quoted in:\n%s", got)
@@ -921,7 +933,7 @@ func TestGenerateDockerfile(t *testing.T) {
 	t.Run("dir_with_spaces", func(t *testing.T) {
 		t.Parallel()
 		dirs := []string{"/home/user/my cache"}
-		got := generateDockerfile("base:v1", nil, dirs, testUserOwner, "", "", "", "")
+		got := generateDockerfile("base:v1", nil, dirs, testUser, "", "", "", "")
 		if !strings.Contains(got, "'/home/user/my cache'") {
 			t.Errorf("dir with spaces not shell-quoted in:\n%s", got)
 		}
@@ -929,7 +941,7 @@ func TestGenerateDockerfile(t *testing.T) {
 
 	t.Run("labels_set", func(t *testing.T) {
 		t.Parallel()
-		got := generateDockerfile("img", nil, nil, testUserOwner, "dig", "ctx", "ckey", "mdig")
+		got := generateDockerfile("img", nil, nil, testUser, "dig", "ctx", "ckey", "mdig")
 		for _, want := range []string{
 			`LABEL md.image_type="specialized"`,
 			`LABEL md.base_digest="dig"`,
