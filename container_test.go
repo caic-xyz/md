@@ -3121,6 +3121,13 @@ func TestContainer(t *testing.T) {
 					t.Errorf("FetchUnmapped(%q) = %v, want error containing %q", p, err, want)
 				}
 			}
+			// The transfer's own failure carries git's and ssh's explanation.
+			failing := *c
+			failing.Client = &Client{Home: home, Logger: logger, Runtime: c.Runtime, env: append(slices.Clone(env),
+				fakeSSHFailureMatchEnv+"=git-upload-pack", fakeSSHFailureTextEnv+"=fatal: upload-pack refused", fakeSSHFailureStatusEnv+"=128")}
+			if _, err := failing.FetchUnmapped(ctx, io.Discard, io.Discard, "/home/user/src/other", host, nil); err == nil || !strings.Contains(err.Error(), "fatal: upload-pack refused") {
+				t.Errorf("FetchUnmapped with a failing transfer = %v, want git's stderr", err)
+			}
 		})
 		//nolint:paralleltest // Must leave no ref that the next step would see.
 		t.Run("shallow", func(t *testing.T) {

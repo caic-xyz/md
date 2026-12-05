@@ -2034,8 +2034,10 @@ func (c *Container) FetchUnmapped(ctx context.Context, stdout, stderr io.Writer,
 		"git", "fetch", "-q", "--atomic", "--prune", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
 		"user@" + c.Name + ":" + dir, "+refs/heads/*:" + prefix + "heads/*", "+HEAD:" + prefix + "HEAD",
 	}
-	if err := c.runCmdOut(ctx, hostRoot, args, stdout, stderr); err != nil {
-		return UnmappedFetch{}, fmt.Errorf("fetch unmapped repository %s: %w", dir, err)
+	// git and ssh explain a failure only on stderr; keep its end for the error.
+	diagnostic := &tailWriter{max: 4096}
+	if err := c.runCmdOut(ctx, hostRoot, args, stdout, io.MultiWriter(stderr, diagnostic)); err != nil {
+		return UnmappedFetch{}, commandErrorWithStderr("fetch unmapped repository "+dir, err, string(diagnostic.buf))
 	}
 	g := &git.Checkout{Root: hostRoot, Logger: c.Logger}
 	refs, err := g.RunGit(ctx, "for-each-ref", "--format=%(objectname) %(refname)", prefix)
@@ -6179,6 +6181,20 @@ type UnmappedFetch struct {
 	// Branch is the checked-out branch, read just before the transfer. Empty
 	// when HEAD is detached.
 	Branch string
+}
+
+// tailWriter keeps the last max bytes written to it.
+type tailWriter struct {
+	buf []byte
+	max int
+}
+
+func (w *tailWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	if extra := len(w.buf) - w.max; extra > 0 {
+		w.buf = w.buf[extra:]
+	}
+	return len(p), nil
 }
 
 // unmappedReposRoot is the container directory that holds the repositories.
