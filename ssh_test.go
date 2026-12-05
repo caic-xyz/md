@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -64,13 +65,88 @@ func TestWriteSSHConfigControlMaster(t *testing.T) {
 	for _, line := range []string{
 		"  BatchMode yes\n",
 		"  ControlMaster auto\n",
-		"  ControlPath " + filepath.ToSlash(filepath.Join(os.TempDir(), "md-md-test.sock")) + "\n",
 		"  ControlPersist 5s\n",
 	} {
 		if !strings.Contains(string(data), line) {
 			t.Errorf("config is missing %q", line)
 		}
 	}
+	var controlPath string
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if after, ok := strings.CutPrefix(line, "  ControlPath "); ok {
+			controlPath = after
+			break
+		}
+	}
+	if !strings.HasSuffix(controlPath, "/md-md-test.sock") {
+		t.Fatalf("ControlPath = %q, want suffix %q", controlPath, "/md-md-test.sock")
+	}
+}
+
+func TestControlSocketPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ControlMaster is not supported on Windows")
+	}
+	const (
+		macosSunPathLimit  = 104
+		opensshTempSuffix  = 17
+		maxUsableSocketLen = macosSunPathLimit - 1 - opensshTempSuffix
+	)
+	checkLimit := func(t *testing.T, p string) {
+		if len(p) > maxUsableSocketLen {
+			t.Fatalf("controlSocketPath len = %d (%q), exceeds %d (104 - 1 - 17)", len(p), p, maxUsableSocketLen)
+		}
+		if strings.Contains(p, `\`) {
+			t.Fatalf("controlSocketPath %q contains backslash", p)
+		}
+	}
+
+	t.Run("macos_tmpdir_long_container_name", func(t *testing.T) {
+		// macOS per-user TMPDIR (~49 chars) must stay private via hashed name
+		// rather than falling back to shared /tmp.
+		dir := "/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T"
+		t.Setenv("TMPDIR", dir)
+		p := controlSocketPath("md-" + strings.Repeat("a", 50))
+		checkLimit(t, p)
+		if !strings.HasPrefix(p, dir+"/md-") || !strings.HasSuffix(p, ".sock") {
+			t.Fatalf("controlSocketPath = %q, want prefix %q and suffix %q", p, dir+"/md-", ".sock")
+		}
+	})
+
+	t.Run("long_tmpdir", func(t *testing.T) {
+		t.Setenv("TMPDIR", "/var/folders/xx/"+strings.Repeat("a", 70)+"/T")
+		p := controlSocketPath("md-my-project-12345678")
+		checkLimit(t, p)
+		if !strings.HasPrefix(p, "/tmp/md-") || !strings.HasSuffix(p, ".sock") {
+			t.Fatalf("controlSocketPath with long TMPDIR = %q, want /tmp/md-<hash>.sock", p)
+		}
+	})
+
+	t.Run("long_container_name", func(t *testing.T) {
+		t.Setenv("TMPDIR", "/tmp")
+		longA := "md-" + strings.Repeat("x", 90) + "-a"
+		longB := "md-" + strings.Repeat("x", 90) + "-b"
+		pA := controlSocketPath(longA)
+		pB := controlSocketPath(longB)
+		checkLimit(t, pA)
+		checkLimit(t, pB)
+		if pA != controlSocketPath(longA) {
+			t.Fatalf("controlSocketPath is not deterministic for %q", longA)
+		}
+		if pA == pB {
+			t.Fatalf("distinct long container names collided at %q", pA)
+		}
+	})
+
+	t.Run("long_tmpdir_and_container_name", func(t *testing.T) {
+		t.Setenv("TMPDIR", "/var/folders/xx/"+strings.Repeat("b", 70)+"/T")
+		longName := "md-" + strings.Repeat("y", 90)
+		p := controlSocketPath(longName)
+		checkLimit(t, p)
+		if !strings.HasPrefix(p, "/tmp/md-") || !strings.HasSuffix(p, ".sock") {
+			t.Fatalf("controlSocketPath = %q, want /tmp/md-*.sock", p)
+		}
+	})
 }
 
 func TestCleanupControlSocketRemovesStaleSocket(t *testing.T) {

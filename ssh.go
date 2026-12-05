@@ -10,6 +10,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -72,10 +74,27 @@ func ensurePublicKey(privPath string) error {
 	return os.WriteFile(pubPath, []byte(pubLine), 0o600) //nolint:gosec // path is constructed from trusted key dir
 }
 
+// maxControlSocketPathLen is the maximum length of a ControlPath string that
+// fits inside macOS's 104-byte sockaddr_un.sun_path (103 chars + NUL) after
+// OpenSSH appends its 17-byte atomic temporary suffix ("." + 16 random chars).
+const maxControlSocketPathLen = 104 - 1 - 17
+
 // controlSocketPath returns the ControlMaster socket path for a container.
+// It stays within macOS's 104-byte Unix domain socket path limit, hashing the
+// container name within os.TempDir() before falling back to /tmp.
 func controlSocketPath(containerName string) string {
+	dir := os.TempDir()
+	name := "md-" + containerName + ".sock"
 	// Use forward slashes: SSH expects POSIX paths for ControlPath.
-	return filepath.ToSlash(filepath.Join(os.TempDir(), "md-"+containerName+".sock"))
+	if p := filepath.ToSlash(filepath.Join(dir, name)); len(p) <= maxControlSocketPathLen {
+		return p
+	}
+	sum := sha256.Sum256([]byte(containerName))
+	shortName := "md-" + hex.EncodeToString(sum[:8]) + ".sock"
+	if p := filepath.ToSlash(filepath.Join(dir, shortName)); len(p) <= maxControlSocketPathLen {
+		return p
+	}
+	return "/tmp/" + shortName
 }
 
 // writeSSHConfig writes the SSH config file for a container.

@@ -1625,6 +1625,88 @@ func TestContainer(t *testing.T) {
 			t.Fatalf("Launch with invalid Git object copy threshold = %v", err)
 		}
 	})
+	t.Run("SSHCommand", func(t *testing.T) {
+		t.Parallel()
+		t.Run("default", func(t *testing.T) {
+			t.Parallel()
+			ct := &Container{
+				Client:        &Client{},
+				Name:          "md-test",
+				sshConfigPath: "/tmp/md-test.conf",
+			}
+			got := ct.SSHCommand([]string{"-q"}, "true")
+			want := []string{"ssh", "-F", "/tmp/md-test.conf", "-q", "md-test", "true"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("SSHCommand() = %q, want %q", got, want)
+			}
+		})
+		t.Run("private_control_path", func(t *testing.T) {
+			t.Parallel()
+			ct := &Container{
+				Client:        &Client{ControlPath: "/tmp/caic-42-%C"},
+				Name:          "md-test",
+				sshConfigPath: "/tmp/md-test.conf",
+			}
+			got := ct.SSHCommand([]string{"-q"}, "true")
+			want := []string{"ssh", "-F", "/tmp/md-test.conf", "-q", "md-test", "true"}
+			if runtime.GOOS != "windows" {
+				want = []string{
+					"ssh", "-F", "/tmp/md-test.conf", "-q",
+					"-o", "ControlMaster=auto",
+					"-o", "ControlPath=/tmp/caic-42-%C",
+					"-o", "ControlPersist=5s",
+					"md-test", "true",
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("SSHCommand() = %q, want %q", got, want)
+			}
+		})
+	})
+	t.Run("UnmappedRepos", func(t *testing.T) {
+		t.Parallel()
+		t.Run("private_control_path", func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			sshLogPath := filepath.Join(t.TempDir(), "ssh.log")
+			srcDir := t.TempDir()
+			logger := testLogger(t)
+			ct := &Container{
+				Client: &Client{
+					Home:          home,
+					XDGConfigHome: filepath.Join(home, ".config"),
+					Logger:        logger,
+					Runtime:       testRunningRuntime(t, logger),
+					ControlPath:   "/tmp/caic-42-%C",
+					env: []string{
+						fakeSSHEnv + "=1",
+						fakeSSHLogEnv + "=" + sshLogPath,
+						fakeSSHSrcEnv + "=" + srcDir,
+					},
+				},
+				Logger: logger,
+				Name:   "md-test",
+			}
+			if _, err := ct.UnmappedRepos(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			sshLog, err := os.ReadFile(sshLogPath) //nolint:gosec // test log under t.TempDir.
+			if err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS == "windows" {
+				if strings.Contains(string(sshLog), "ControlPath=") {
+					t.Fatalf("SSH args on Windows unexpectedly contain ControlPath:\n%s", sshLog)
+				}
+				return
+			}
+			for _, want := range []string{"ControlMaster=auto", "ControlPath=/tmp/caic-42-%C", "ControlPersist=5s"} {
+				if !strings.Contains(string(sshLog), want) {
+					t.Fatalf("UnmappedRepos SSH args = %q, want %q", sshLog, want)
+				}
+			}
+		})
+	})
 	t.Run("prepareTailscaleAuthKey", func(t *testing.T) {
 		t.Parallel()
 		t.Run("valid", func(t *testing.T) {

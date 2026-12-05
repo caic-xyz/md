@@ -199,11 +199,30 @@ type Client struct {
 	// Logger receives md package logs. It must be non-nil.
 	Logger *slog.Logger
 
-	// ControlMaster enables SSH ControlMaster connection multiplexing.
-	// When true, SSH connections are shared via a persistent socket,
-	// reducing connection overhead. Disabled by default because stale
-	// sockets can cause connectivity issues that are hard to diagnose.
+	// ControlMaster enables SSH ControlMaster connection multiplexing in
+	// generated ~/.ssh/config.d/<container>.conf files. When true, SSH
+	// connections are shared via a persistent socket, reducing connection
+	// overhead. Disabled by default because stale sockets can cause
+	// connectivity issues that are hard to diagnose.
 	ControlMaster bool
+
+	// ControlPath enables private SSH ControlMaster multiplexing for this
+	// client's internal SSH and Git-over-SSH commands without writing
+	// ControlMaster directives into ~/.ssh/config.d/<container>.conf.
+	//
+	// Callers typically pass a process-scoped path inside a 0700 per-user
+	// directory with OpenSSH tokens, such as
+	// "$XDG_RUNTIME_DIR/mytool/ctrl-1234-%C", so unrelated user ssh sessions do
+	// not share the control socket. Keep the expanded path within 86 bytes on
+	// macOS (104-byte sun_path minus NUL and OpenSSH's 17-byte atomic temp
+	// suffix; %C expands to 40 characters).
+	//
+	// When set on non-Windows platforms, internal Git-over-SSH commands set
+	// GIT_SSH_COMMAND by appending the ControlMaster -o flags to any existing
+	// GIT_SSH_COMMAND (or defaulting to "ssh"), which takes precedence over
+	// GIT_SSH and core.sshCommand. Ignored on Windows, where OpenSSH does not
+	// support ControlMaster sockets.
+	ControlPath string
 
 	// Tokens.
 	GithubToken string // GitHub API token for Docker build secrets.
@@ -743,10 +762,33 @@ func (c *Client) containerFromRuntime(ctx context.Context, raw containers.Contai
 	return ct, nil
 }
 
+func (c *Client) sshControlArgs() []string {
+	if runtime.GOOS == "windows" || c.ControlPath == "" {
+		return nil
+	}
+	return []string{
+		"-o", "ControlMaster=auto",
+		"-o", "ControlPath=" + c.ControlPath,
+		"-o", "ControlPersist=5s",
+	}
+}
+
 func (c *Client) commandEnv(extra ...string) []string {
 	overrides := append([]string(nil), c.env...)
 	overrides = append(overrides, extra...)
-	return containers.EnvWithOverrides(os.Environ(), overrides)
+	env := containers.EnvWithOverrides(os.Environ(), overrides)
+	if ctrlArgs := c.sshControlArgs(); len(ctrlArgs) > 0 {
+		gitSSH := "ssh"
+		for _, kv := range env {
+			if val, ok := strings.CutPrefix(kv, "GIT_SSH_COMMAND="); ok && val != "" {
+				gitSSH = val
+			}
+		}
+		env = containers.EnvWithOverrides(env, []string{
+			"GIT_SSH_COMMAND=" + gitSSH + " " + shellQuoteArgs(ctrlArgs),
+		})
+	}
+	return env
 }
 
 // globalGitIdentity returns the host user's Git identity. It intentionally
