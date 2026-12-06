@@ -287,6 +287,42 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 `
 
+// smokeForeignUserDockerfile adds a `user` account at UID/GID 1000 whose home
+// mixes md-user's layout with a foreign base's: a tree, a Git repository and a
+// read-only module cache shared with md-share as md-user's build shares them,
+// next to a private file and the account's default dotfiles, which only the
+// owner can write. The specialized build must move the account without
+// re-owning the shared content.
+const smokeForeignUserDockerfile = smokeForeignBaseDockerfile + `RUN groupadd --gid 65520 md-share && groupadd --gid 1000 user \
+ && useradd --uid 1000 --gid 1000 -G md-share -m -s /bin/bash user
+USER user
+WORKDIR /home/user
+RUN mkdir -p -m 0700 .ssh .config/tool \
+ && mkdir -p .local/bin go/pkg/mod/example.com/m@v1 \
+ && printf '#!/bin/sh\n' >.local/bin/shared && chmod 0755 .local/bin/shared \
+ && printf 'secret\n' >.config/tool/token && chmod 0600 .config/tool/token \
+ && printf 'module example.com/m\n' >go/pkg/mod/example.com/m@v1/go.mod \
+ && git init -q repo && git -C repo -c user.name=md -c user.email=md@example.invalid commit -q --allow-empty -m init \
+ && chgrp -R md-share .local go repo && chmod -R g=u .local go repo \
+ && chmod -R a-w go/pkg/mod
+USER root
+`
+
+// smokeMovedAccountCheck runs as root in /home/user of a specialized image
+// whose account moved from 1000:1000 to 1001:1001. It prints the account and
+// the owners of representative paths, then every entry that breaks the
+// contract: world-writable, unsafe for sshd StrictModes, or unusable by the
+// account as its owner could use it. It ends with writes the account must be
+// able to make.
+const smokeMovedAccountCheck = `set -e
+id -u user; id -g user; id -G user
+stat -c '%u:%g %n' .local/bin/shared .config/tool/token .profile repo repo/.git go/pkg/mod/example.com
+find . -xdev ! -type l -perm -o=w -printf 'world-writable %p\n'
+find . .ssh -maxdepth 0 \( ! -uid 1001 -o -perm /022 \) -printf 'unsafe for sshd %p\n'
+find . -xdev ! -type l ! -uid 1001 \( \( ! -gid 65520 ! -gid 1001 \) -o \( -perm -u=r ! -perm -g=r \) -o \( -perm -u=w ! -perm -g=w \) -o \( -perm -u=x ! -perm -g=x \) \) -printf 'unusable %p\n'
+su user -c 'git -C repo status --porcelain && touch .local/bin/shared && find go/pkg/mod -type d -exec chmod u+w {} + && rm -r go/pkg/mod'
+`
+
 // smokeForeignMetadataDockerfile adds an inherited ENTRYPOINT and a non-root
 // USER, which md resets: the base image's USER would otherwise run the build's
 // own layers and its ENTRYPOINT would run instead of the md entrypoint. Its
@@ -621,6 +657,21 @@ func TestSmoke(t *testing.T) {
 			t.Run("serialized", func(t *testing.T) {
 				t.Run("launch", func(t *testing.T) {
 					ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-launch", false, sharedCaches...)
+
+					// Startup must not copy the image's home into the
+					// container: on overlay storage every re-owned file
+					// lands whole in the writable layer.
+					t.Run("writable_layer", func(t *testing.T) {
+						size, err := client.Runtime.DiskUsage(t.Context(), ct.Name)
+						if err != nil {
+							t.Fatalf("measure writable layer: %v", err)
+						}
+						t.Logf("writable layer after startup: %d bytes", size)
+						const limit = 100 << 20
+						if size > limit {
+							t.Fatalf("writable layer after startup is %d bytes, want at most %d", size, limit)
+						}
+					})
 
 					t.Run("sudo", func(t *testing.T) {
 						ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-sudo", true, sharedCaches...)
@@ -1319,15 +1370,14 @@ func TestSmoke(t *testing.T) {
 				metadataDockerfile, app := smokeForeignMetadataDockerfile(metadataUID, metadataGID)
 				metadata := ensureSmokeFixture(t, t.Context(), client, "debian-slim-metadata", metadataDockerfile)
 
-				// Build the launchable image first: when md's identity is 1001:1001, as
-				// on CI's Docker host, the host-owned build below reuses its agent layer,
-				// and removing that build keeps the shared layers.
+				owned := ensureSmokeFixture(t, t.Context(), client, "debian-slim-user", smokeForeignUserDockerfile)
 				prebuildSpecializedImage(t, t.Context(), client, reduced, nil)
 				t.Run("host_owned_build_setup", func(t *testing.T) {
 					// Exercise Docker's foreign-host identity even on rootless Podman.
-					// The build moves the account to 1001:1001 before the real setup
-					// runner installs agents, and host-owned dirs follow the install.
-					id, err := buildSmokeSpecializedDockerfile(t, t.Context(), client, reduced,
+					// The build moves the account from 1000:1000 to 1001:1001 before the
+					// real setup runner installs agents into the existing home, and
+					// host-owned dirs follow the install.
+					id, err := buildSmokeSpecializedDockerfile(t, t.Context(), client, owned,
 						userIdentity{uid: 1001, gid: 1001}, []string{"/home/user/.claude", "/home/user/.local/share"})
 					if err != nil {
 						t.Fatalf("building with host owner 1001:1001: %v", err)
@@ -1336,26 +1386,42 @@ func TestSmoke(t *testing.T) {
 					// parent layers before building the other foreign fixtures.
 					t.Cleanup(func() { removeSmokeImageIfPresent(t, context.WithoutCancel(t.Context()), client, id) })
 					// The image carries the final ownership, so startup rewrites nothing.
-					out, err := client.Runtime.Run(t.Context(), "", "run", "--rm", id, "sh", "-c",
-						"id -u user; id -g user; find /home/user -xdev \\( ! -uid 1001 -o ! -gid 1001 \\) -print")
+					// Content shared with md-share keeps its owner; the rest moves, and
+					// re-owned md-share entries keep that group.
+					out, err := client.Runtime.Run(t.Context(), "", "run", "--rm", "-w", "/home/user", id, "sh", "-c", smokeMovedAccountCheck)
 					if err != nil {
 						t.Fatalf("inspecting the host-owned build: %v\n%s", err, out)
 					}
-					if got, want := strings.TrimSpace(out), "1001\n1001"; got != want {
-						t.Errorf("account and home ownership = %q, want %q (paths listed are not owned by 1001:1001)", got, want)
+					want := "1001\n1001\n1001 65520\n" +
+						"1000:65520 .local/bin/shared\n1001:1001 .config/tool/token\n1001:1001 .profile\n" +
+						"1001:65520 repo\n1001:65520 repo/.git\n1001:65520 go/pkg/mod/example.com"
+					if got := strings.TrimSpace(out); got != want {
+						t.Errorf("moved account state = %q, want %q", got, want)
 					}
 				})
 
 				t.Run("identity_collision", func(t *testing.T) {
 					// Mapping md's account onto an identity that another account holds
-					// would share that account's files: the build must fail naming it.
-					id, err := buildSmokeSpecializedDockerfile(t, t.Context(), client, metadata, app, nil)
-					if err == nil {
-						removeSmokeImageIfPresent(t, t.Context(), client, id)
-						t.Fatalf("building with the UID/GID of app (%s) succeeded", app.owner())
-					}
-					if want := fmt.Sprintf("md cannot map user to host UID %d: it is already used by 'app'", app.uid); !strings.Contains(err.Error(), want) {
-						t.Errorf("build error does not contain %q:\n%v", want, err)
+					// would share that account's files: the build must fail naming it,
+					// whether it creates the account or moves the existing one.
+					for _, tc := range []struct {
+						name, base string
+						user       userIdentity
+						owner      string
+					}{
+						{"created", metadata, app, "app"},
+						{"moved", owned, userIdentity{uid: 65534, gid: 1001}, "nobody"},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							id, err := buildSmokeSpecializedDockerfile(t, t.Context(), client, tc.base, tc.user, nil)
+							if err == nil {
+								removeSmokeImageIfPresent(t, t.Context(), client, id)
+								t.Fatalf("building with the UID/GID of %s (%s) succeeded", tc.owner, tc.user.owner())
+							}
+							if want := fmt.Sprintf("md cannot map user to host UID %d: it is already used by '%s'", tc.user.uid, tc.owner); !strings.Contains(err.Error(), want) {
+								t.Errorf("build error does not contain %q:\n%v", want, err)
+							}
+						})
 					}
 				})
 

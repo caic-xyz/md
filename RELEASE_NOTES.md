@@ -21,10 +21,12 @@
 - Native Linux Docker and rootful Podman hosts whose UID/GID is not 1000 no longer copy the image's home into every
   container: the specialized image build moves `user` to the host UID/GID once, before installing coding agents,
   instead of container startup re-owning the home. New containers start with a small writable layer, and `md fork`
-  and container removal no longer copy or delete gigabytes. On such hosts the specialized image is larger by the
-  base image's home size, its first build takes longer, and changing the host UID/GID reinstalls coding agents. A
-  base image whose other account or group already holds the host UID/GID now fails its image build naming that
-  entry, instead of failing at container start. Containers created by an earlier md keep the old behavior; recreate
-  them to get the fix.
+  and container removal no longer copy or delete gigabytes. In md-user, `user` additionally belongs to the group
+  `md-share` (GID 65520), which owns the image's home content, so the specialized image uses that home without
+  re-owning or duplicating it. Debian reserves GID 65520 and systemd leaves it unused, so the group gives no access
+  to host files on bind mounts, unlike a regular host GID. On a base image without `md-share`, the build re-owns the
+  home, and the image grows by its size. Changing the host UID/GID reinstalls coding agents. A base image whose
+  other account or group already holds the host UID/GID fails its image build naming that entry, instead of failing
+  at container start. Containers created by an earlier md keep the old behavior; recreate them to get the fix.
 - The container's `~/src/AGENTS.md` asks the agent to commit its work in repositories it clones under `~/src`, and no
   longer asks it to list them in its final reply.

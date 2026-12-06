@@ -1368,10 +1368,8 @@ func generateDockerfile(baseImage string, active []activeCM, dirs []string, user
 	df.WriteString("RUN /root/setup/check.sh\n")
 	// Place the account and its home at md's identity once, before the agent
 	// install writes files as it. Rewriting ownership at startup would instead
-	// copy the whole home into each container's writable layer. When the
-	// identity moves, this layer duplicates the re-owned home in the image; when
-	// the base already has it, the step changes no files. The line is constant
-	// per host, so it keeps the agent layer reusable.
+	// copy the whole home into each container's writable layer. The line is
+	// constant per host, so it keeps the agent layer reusable.
 	fmt.Fprintf(&df, "RUN /root/setup/identity.sh %d %d\n", user.uid, user.gid)
 	// Install before injecting host-owned caches and directories, which can make
 	// the home unwritable to the account.

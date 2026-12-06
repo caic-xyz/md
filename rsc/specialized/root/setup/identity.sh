@@ -6,11 +6,28 @@
 # Place the development account at md's container UID/GID; the specialized build runs it once.
 #
 # The build runs it as root after the contract check and before installing
-# coding agents, so agent files are written with the final owner and the home
-# is rewritten in one image layer. An account already at the identity is left
-# unchanged. Startup then finds the account at the requested identity:
-# rewriting ownership in a container would copy every changed file into its
-# writable layer.
+# coding agents, so agent files are written with the final owner. An account
+# already at the identity is left unchanged. Startup then finds the account at
+# the requested identity: rewriting ownership in a container would copy every
+# changed file into its writable layer.
+#
+# Moving an account renumbers it and its primary group without re-owning
+# content the md-share group can use as its owner can: md-user's build gives
+# its home to md-share (rsc/user/home/user/setup/share_with_group.sh) and makes
+# the account a member, so re-owning every file, which would duplicate the
+# whole home in this layer, is unnecessary. Among the entries the account
+# owned, the build re-owns:
+# - the home and ~/.ssh, which sshd StrictModes requires the account to own;
+# - Git repositories (each .git, its worktree, and the directories under .git):
+#   Git refuses a worktree, .git or gitdir another user owns;
+# - read-only directories, which their owner can make writable to remove
+#   content, as `go clean -modcache` does;
+# - every other entry except symlinks, unless md-share owns it and its group
+#   bits include the owner's.
+# On a base image without md-share, every entry the account owned except
+# symlinks is re-owned. A re-owned entry in the old primary group moves to the
+# new GID; one in another group keeps it. Entries another account owns in the
+# primary group follow the group's new GID.
 #
 # Usage: identity.sh UID GID
 
@@ -43,8 +60,7 @@ reject_collision() {
 }
 
 # set_id FILE NAME FIELD ID rewrites FIELD of entry NAME. usermod -u would also
-# walk the home, and groupmod -g would leave file groups behind; the caller
-# rewrites ownership in a single walk instead.
+# walk the home and re-own every file the account owns.
 set_id() {
   local file="$1" name="$2" field="$3" id="$4" tmp
   tmp="$(mktemp)"
@@ -85,10 +101,28 @@ fi
 set_id /etc/passwd "$MD_USER" 3 "$target_uid"
 set_id /etc/passwd "$MD_USER" 4 "$target_gid"
 set_id /etc/group "$group" 3 "$target_gid"
-# One walk moves the owner and the group independently, so a file that only
-# shares one of them keeps the other. -xdev keeps the walk inside the image
-# filesystem; chown -h re-owns symlinks without following them.
-find "$MD_HOME" -xdev \
-  \( -uid "$old_uid" -exec chown -h "$target_uid" {} + -false \) -o \
-  \( -gid "$old_gid" -exec chown -h ":$target_gid" {} + \)
-log "moved the $MD_USER account from UID/GID $old_uid:$old_gid to $target_uid:$target_gid"
+owner="$target_uid:$target_gid"
+reown=(-uid "$old_uid")
+share_gid="$(getent group md-share | awk -F: '{ print $3 }')" || true
+if [ -n "$share_gid" ]; then
+  reown+=(\(
+    -path "$MD_HOME" -o -path "$MD_HOME/.ssh" -o -path "$MD_HOME/.ssh/*"
+    -o -name .git -o \( -type d \( -path '*/.git/*' -o ! -perm -u=w \) \)
+    -o ! -gid "$share_gid"
+    -o \( -perm -u=r ! -perm -g=r \) -o \( -perm -u=w ! -perm -g=w \) -o \( -perm -u=x ! -perm -g=x \)
+    \))
+fi
+regroup=(-false)
+if [ "$old_gid" != "$target_gid" ]; then
+  regroup=(! -uid "$old_uid" -gid "$old_gid")
+fi
+# Each .git path is also printed so its worktree is re-owned below. -xdev keeps
+# the walk inside the image filesystem; chown -h never follows a symlink.
+keep_group=(\( -gid "$old_gid" -exec chown -h "$owner" {} + -o -exec chown -h "$target_uid" {} + \))
+find "$MD_HOME" -xdev \( -name .git -print0 -o -true \) ! -type l \( \
+  \( "${reown[@]}" \) "${keep_group[@]}" \
+  -o "${regroup[@]}" -exec chown -h ":$target_gid" {} + \) |
+  while IFS= read -r -d '' git; do
+    find "${git%/.git}" -maxdepth 0 -uid "$old_uid" "${keep_group[@]}"
+  done
+log "moved the $MD_USER account from UID/GID $old_uid:$old_gid to $owner"
