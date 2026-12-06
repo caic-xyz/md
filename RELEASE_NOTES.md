@@ -15,6 +15,9 @@
   to any existing `GIT_SSH_COMMAND` or defaulting to `ssh`, which takes precedence over `GIT_SSH` and
   `core.sshCommand`). The `-control-master` socket path stays within macOS's 104-byte Unix domain socket path limit
   under long `TMPDIR` values or container names.
+- Generated `~/.ssh/config.d/<container>.conf` files now set `ServerAliveInterval 0`, overriding any global `Host *`
+  keepalive settings in `~/.ssh/config` so local container SSH sessions and `ControlMaster` sockets do not drop during
+  host swap stalls.
 - Native Linux Docker and rootful Podman hosts whose UID/GID is not 1000 no longer copy the image's home into every
   container: the specialized image build moves `user` to the host UID/GID once, before installing coding agents,
   instead of container startup re-owning the home. New containers start with a small writable layer, and `md fork`

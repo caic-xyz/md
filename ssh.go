@@ -118,6 +118,9 @@ func writeSSHConfig(configDir, containerName string, port int32, identityFile, k
 			"  AddressFamily inet\n"+
 			"  GSSAPIAuthentication no\n"+
 			"  ConnectTimeout 5\n"+
+			"  # Disable keepalives on loopback so host swap stalls do not tear down\n"+
+			"  # sessions or ControlMaster sockets.\n"+
+			"  ServerAliveInterval 0\n"+
 			"  PreferredAuthentications publickey\n"+
 			"  HostKeyAlgorithms ssh-ed25519\n"+
 			"  PubkeyAcceptedAlgorithms ssh-ed25519\n"+
