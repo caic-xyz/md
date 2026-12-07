@@ -46,9 +46,23 @@ func newSmokeClient(t *testing.T, rt string) *Client {
 		t.Fatalf("write storage.conf: %v", err)
 	}
 
+	// Rootless Podman keeps its pause process, alive file and tmp dir under
+	// XDG_RUNTIME_DIR, and `system reset` kills and deletes them. Concurrent
+	// smoke groups each get their own so one group's cleanup cannot reset
+	// another's running containers. Podman 4 binds rootlessport's socket at
+	// $XDG_RUNTIME_DIR/libpod/tmp/rootlessport<N>/.bp.sock, which under
+	// t.TempDir comes within a few bytes of the Unix socket path limit.
+	runtimeDir, err := os.MkdirTemp("", "md-xdg-") //nolint:usetesting // t.TempDir's path is too long for Podman's sockets.
+	if err != nil {
+		t.Fatalf("create runtime dir: %v", err)
+	}
+	// Registered before the reset cleanup below, so it runs after it.
+	t.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
+
 	logger := logtest.New(t)
 	clientEnv := []string{
 		"HOME=" + tmpHome,
+		"XDG_RUNTIME_DIR=" + runtimeDir,
 		"GIT_SSH_COMMAND=ssh -F " + filepath.Join(tmpHome, ".ssh", "config"),
 		"XDG_CONFIG_HOME=" + filepath.Join(tmpHome, ".config"),
 		// Force the private store for rootful Podman too, and override any
@@ -96,6 +110,19 @@ func newSmokeClient(t *testing.T, rt string) *Client {
 	}
 	t.Logf("%s storage: %s", rt, storage)
 	return client
+}
+
+// newSmokeSiblingClient returns a second client over c's home and store, as a
+// second md process on the same host would use. Each client serializes only its
+// own builds and launches, so siblings build different images concurrently. The
+// store cleanup stays with c.
+func newSmokeSiblingClient(t *testing.T, c *Client) *Client {
+	sibling, err := newClient(t.Context(), c.Home, logtest.New(t), c.Runtime, io.Discard)
+	if err != nil {
+		t.Fatalf("newClient: %v", err)
+	}
+	sibling.env = c.env
+	return sibling
 }
 
 // checkSmokePodmanStore refuses remote connections and inherited storage overrides
@@ -626,735 +653,741 @@ func TestSmoke(t *testing.T) {
 			}
 			t.Parallel()
 
-			client := newSmokeClient(t, rt)
+			// md_user and foreign_base share no image, so they run concurrently,
+			// each with its own client and, on Podman, its own private store.
+			// foreign_base therefore never sees md-user content and needs no prune.
+			t.Run("md_user", func(t *testing.T) {
+				t.Parallel()
+				client := newSmokeClient(t, rt)
 
-			info, err := client.Runtime.Info(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			rootlessRuntime := info.Rootless
+				info, err := client.Runtime.Info(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				rootlessRuntime := info.Rootless
 
-			// Rootless Podman adds --userns=keep-id, which puts the inner
-			// container in a user namespace. Nested newuidmap then fails
-			// with EPERM — user namespace stacking is not supported.
-			// Rootful Docker and rootful Podman do not have this limitation.
-			// Error: "newuidmap: write to uid_map failed: Operation not permitted"
-			nestedOK := !rootlessRuntime
+				// Rootless Podman adds --userns=keep-id, which puts the inner
+				// container in a user namespace. Nested newuidmap then fails
+				// with EPERM — user namespace stacking is not supported.
+				// Rootful Docker and rootful Podman do not have this limitation.
+				// Error: "newuidmap: write to uid_map failed: Operation not permitted"
+				nestedOK := !rootlessRuntime
 
-			// Fetch md-user upfront so all subtests can reuse it.
-			baseImage := ensureImages(t, t.Context(), client)
+				// Fetch md-user upfront so all subtests can reuse it.
+				baseImage := ensureImages(t, t.Context(), client)
 
-			// Share one cache-bearing specialized image across API and CLI tests.
-			// Distinct images reuse the agent layer, but rootless Podman prepares
-			// an expensive ID mapping for each one.
-			smokeCacheSource := filepath.Join(t.TempDir(), "smoke-cache")
-			if err := os.Mkdir(smokeCacheSource, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(smokeCacheSource, "hello.txt"), []byte("cache-works"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			sharedCaches := []CacheMount{{
-				Name:          "smoke-cache",
-				HostPath:      smokeCacheSource,
-				ContainerPath: "/home/user/.cache/smoke",
-			}}
+				// Share one cache-bearing specialized image across API and CLI tests.
+				// Distinct images reuse the agent layer, but rootless Podman prepares
+				// an expensive ID mapping for each one.
+				smokeCacheSource := filepath.Join(t.TempDir(), "smoke-cache")
+				if err := os.Mkdir(smokeCacheSource, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(smokeCacheSource, "hello.txt"), []byte("cache-works"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sharedCaches := []CacheMount{{
+					Name:          "smoke-cache",
+					HostPath:      smokeCacheSource,
+					ContainerPath: "/home/user/.cache/smoke",
+				}}
 
-			// Pre-build the specialized image once so subtests reuse it.
-			prebuildSpecializedImage(t, t.Context(), client, baseImage, sharedCaches)
+				// Pre-build the specialized image once so subtests reuse it.
+				prebuildSpecializedImage(t, t.Context(), client, baseImage, sharedCaches)
 
-			// Serialized group: these subtests share the same
-			// specialized image, so running them sequentially avoids
-			// redundant image-build checks.
-			t.Run("serialized", func(t *testing.T) {
-				t.Run("launch", func(t *testing.T) {
-					ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-launch", false, sharedCaches...)
+				// Serialized group: these subtests share the same
+				// specialized image, so running them sequentially avoids
+				// redundant image-build checks.
+				t.Run("serialized", func(t *testing.T) {
+					t.Run("launch", func(t *testing.T) {
+						ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-launch", false, sharedCaches...)
 
-					// Startup must not copy the image's home into the
-					// container: on overlay storage every re-owned file
-					// lands whole in the writable layer.
-					t.Run("writable_layer", func(t *testing.T) {
-						size, err := client.Runtime.DiskUsage(t.Context(), ct.Name)
-						if err != nil {
-							t.Fatalf("measure writable layer: %v", err)
-						}
-						t.Logf("writable layer after startup: %d bytes", size)
-						const limit = 100 << 20
-						if size > limit {
-							t.Fatalf("writable layer after startup is %d bytes, want at most %d", size, limit)
-						}
-					})
-
-					t.Run("sudo", func(t *testing.T) {
-						ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-sudo", true, sharedCaches...)
-						out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "echo '"+ct.sudoPassword+"' | sudo -S whoami"))
-						if err != nil {
-							t.Fatalf("sudo whoami: %v", err)
-						}
-						if got := strings.TrimSpace(out); got != "root" {
-							t.Fatalf("sudo whoami expected 'root', got %q", got)
-						}
-						t.Log("sudo works inside the container")
-
-						t.Run("fork_removes_sudo", func(t *testing.T) {
-							cleanupImage := "md-fork-" + ct.Name
-							t.Cleanup(func() {
-								cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
-								defer cancel()
-								removeSmokeImageIfPresent(t, cleanupCtx, client, cleanupImage)
-							})
-
-							var forkStdout, forkStderr strings.Builder
-							forkRepos := make([]ForkRepo, len(ct.Repos))
-							for i, r := range ct.Repos {
-								forkRepos[i] = ForkRepo{GitRoot: r.GitRoot, SourceBranches: r.Branches, DestPrimary: r.Branches[0] + "-0"}
-							}
-							fork, err := ct.Fork(t.Context(), &forkStdout, &forkStderr, &ForkOpts{
-								Repos:   forkRepos,
-								Quiet:   true,
-								Sudo:    false,
-								MaxCPUs: DefaultMaxCPUs,
-							})
+						// Startup must not copy the image's home into the
+						// container: on overlay storage every re-owned file
+						// lands whole in the writable layer.
+						t.Run("writable_layer", func(t *testing.T) {
+							size, err := client.Runtime.DiskUsage(t.Context(), ct.Name)
 							if err != nil {
-								t.Fatalf("Fork without sudo: %v\nstdout:\n%s\nstderr:\n%s", err, forkStdout.String(), forkStderr.String())
+								t.Fatalf("measure writable layer: %v", err)
 							}
-							t.Cleanup(func() {
-								cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
-								defer cancel()
-								if err := fork.Purge(cleanupCtx, io.Discard, io.Discard); err != nil {
-									t.Logf("cleanup %s: %v", fork.Name, err)
+							t.Logf("writable layer after startup: %d bytes", size)
+							const limit = 100 << 20
+							if size > limit {
+								t.Fatalf("writable layer after startup is %d bytes, want at most %d", size, limit)
+							}
+						})
+
+						t.Run("sudo", func(t *testing.T) {
+							ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-sudo", true, sharedCaches...)
+							out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "echo '"+ct.sudoPassword+"' | sudo -S whoami"))
+							if err != nil {
+								t.Fatalf("sudo whoami: %v", err)
+							}
+							if got := strings.TrimSpace(out); got != "root" {
+								t.Fatalf("sudo whoami expected 'root', got %q", got)
+							}
+							t.Log("sudo works inside the container")
+
+							t.Run("fork_removes_sudo", func(t *testing.T) {
+								cleanupImage := "md-fork-" + ct.Name
+								t.Cleanup(func() {
+									cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+									defer cancel()
+									removeSmokeImageIfPresent(t, cleanupCtx, client, cleanupImage)
+								})
+
+								var forkStdout, forkStderr strings.Builder
+								forkRepos := make([]ForkRepo, len(ct.Repos))
+								for i, r := range ct.Repos {
+									forkRepos[i] = ForkRepo{GitRoot: r.GitRoot, SourceBranches: r.Branches, DestPrimary: r.Branches[0] + "-0"}
+								}
+								fork, err := ct.Fork(t.Context(), &forkStdout, &forkStderr, &ForkOpts{
+									Repos:   forkRepos,
+									Quiet:   true,
+									Sudo:    false,
+									MaxCPUs: DefaultMaxCPUs,
+								})
+								if err != nil {
+									t.Fatalf("Fork without sudo: %v\nstdout:\n%s\nstderr:\n%s", err, forkStdout.String(), forkStderr.String())
+								}
+								t.Cleanup(func() {
+									cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+									defer cancel()
+									if err := fork.Purge(cleanupCtx, io.Discard, io.Discard); err != nil {
+										t.Logf("cleanup %s: %v", fork.Name, err)
+									}
+								})
+
+								if fork.Sudo {
+									t.Fatal("fork reports sudo enabled, want disabled")
+								}
+								verifyCmd := "if id -nG | tr ' ' '\\n' | grep -qx sudo; then echo user-still-in-sudo-group; exit 1; fi" +
+									"; if sudo -n true >/tmp/md-sudo-check 2>&1; then echo sudo-still-works; exit 1; fi" +
+									"; cat /tmp/md-sudo-check"
+								out, err = fork.runCmd(t.Context(), "", fork.SSHCommand(nil, verifyCmd))
+								if err != nil {
+									t.Fatalf("verify sudo removed: %v\n%s", err, out)
 								}
 							})
+						})
 
-							if fork.Sudo {
-								t.Fatal("fork reports sudo enabled, want disabled")
+						t.Run("file_io", func(t *testing.T) {
+							if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "echo hello > /tmp/smoke-test && cat /tmp/smoke-test")); err != nil {
+								t.Fatalf("file I/O: %v", err)
 							}
-							verifyCmd := "if id -nG | tr ' ' '\\n' | grep -qx sudo; then echo user-still-in-sudo-group; exit 1; fi" +
-								"; if sudo -n true >/tmp/md-sudo-check 2>&1; then echo sudo-still-works; exit 1; fi" +
-								"; cat /tmp/md-sudo-check"
-							out, err = fork.runCmd(t.Context(), "", fork.SSHCommand(nil, verifyCmd))
+						})
+
+						t.Run("timezone", func(t *testing.T) {
+							// The host /etc/localtime mount must not follow a symlink and
+							// clobber /usr/share/zoneinfo/Etc/UTC.
+							out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "TZ=UTC date +%z"))
 							if err != nil {
-								t.Fatalf("verify sudo removed: %v\n%s", err, out)
+								t.Fatalf("TZ=UTC date: %v", err)
+							}
+							if out != "+0000" {
+								t.Fatalf("TZ=UTC date +%%z = %q, want +0000", out)
+							}
+						})
+
+						t.Run("list", func(t *testing.T) {
+							list, err := client.List(t.Context())
+							if err != nil {
+								t.Fatalf("List: %v", err)
+							}
+							var found *Container
+							for _, c := range list {
+								if c.Name == ct.Name {
+									found = c
+									break
+								}
+							}
+							if found == nil {
+								t.Fatalf("container %s not found in list output", ct.Name)
+							}
+							if found.SSHPort <= 0 {
+								t.Errorf("SSHPort is %d, expected positive", found.SSHPort)
+							} else {
+								t.Logf("SSHPort=%d", found.SSHPort)
+							}
+							if found.VNCPort > 0 {
+								t.Logf("VNCPort=%d", found.VNCPort)
+							}
+							if found.Sudo != ct.Sudo {
+								t.Errorf("Sudo = %v, want %v", found.Sudo, ct.Sudo)
+							}
+							t.Logf("Sudo=%v", found.Sudo)
+						})
+					})
+
+					t.Run("mounts", func(t *testing.T) {
+						// Bind-mount two host directories: one writable, one
+						// read-only. This guards the runtime -v mount contract,
+						// which is distinct from cache injection (caches are
+						// COPYed into the image at build time, not mounted). The
+						// unprivileged "user" account must read and write a
+						// writable mount while the host keeps ownership of the
+						// files, and a read-only mount must be readable but reject
+						// writes. Under rootless podman this depends on
+						// --userns=keep-id mapping the host user to "user".
+						//
+						// The mount directories are left host-user-owned at 0700,
+						// mirroring how AgentMounts exposes the host's real config
+						// dirs (e.g. ~/.claude), so the test exercises the actual
+						// invariant rather than a permissive world-writable dir.
+						hostRW := t.TempDir()
+						hostRO := t.TempDir()
+						if err := os.WriteFile(filepath.Join(hostRW, "seed.txt"), []byte("rw-seed\n"), 0o600); err != nil {
+							t.Fatalf("seed writable mount: %v", err)
+						}
+						if err := os.WriteFile(filepath.Join(hostRO, "seed.txt"), []byte("ro-seed\n"), 0o600); err != nil {
+							t.Fatalf("seed read-only mount: %v", err)
+						}
+
+						ct, err := client.Container()
+						if err != nil {
+							t.Fatalf("Container: %v", err)
+						}
+						ct.Name = "md-smoke-" + rt + "-mounts"
+						removeSmokeContainerIfPresent(t, t.Context(), client, ct.Name)
+						opts := &StartOpts{
+							BaseImage: baseImage,
+							Quiet:     true,
+							Caches:    sharedCaches,
+							Mounts: []Mount{
+								{HostPath: hostRW, ContainerPath: "/home/user/mnt-rw"},
+								{HostPath: hostRO, ContainerPath: "/home/user/mnt-ro", ReadOnly: true},
+							},
+						}
+						if err := ct.Launch(t.Context(), os.Stdout, os.Stderr, opts); err != nil {
+							t.Fatalf("Launch: %v", err)
+						}
+						t.Cleanup(func() {
+							cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+							defer cancel()
+							if err := ct.Purge(cleanupCtx, io.Discard, io.Discard); err != nil {
+								t.Logf("cleanup %s: %v", ct.Name, err)
+							}
+						})
+						if _, err := ct.Connect(t.Context(), io.Discard, io.Discard, opts); err != nil {
+							t.Fatalf("Connect: %v", err)
+						}
+
+						t.Run("writable", func(t *testing.T) {
+							// Read the host-seeded file and write a new one, all as
+							// the unprivileged "user" account.
+							writeCmd := `test "$(id -un)" = user || { echo "unexpected user: $(id -un)"; exit 1; }`
+							if rootlessRuntime {
+								writeCmd += ` && test "$(id -u)" = 1000 || { echo "unexpected uid: $(id -u)"; exit 1; }`
+							}
+							writeCmd += ` && cat /home/user/mnt-rw/seed.txt` +
+								` && printf 'from-container\n' > /home/user/mnt-rw/written.txt`
+							out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, writeCmd))
+							if err != nil {
+								t.Fatalf("read+write writable mount: %v\n%s", err, out)
+							}
+							if !strings.Contains(out, "rw-seed") {
+								t.Fatalf("writable mount read = %q, want to contain %q", out, "rw-seed")
+							}
+							// The container's write must be visible back on the
+							// host with the expected content.
+							data, err := os.ReadFile(filepath.Join(hostRW, "written.txt")) //nolint:gosec // hostRW is a test temp dir.
+							if err != nil {
+								t.Fatalf("read container-written file on host: %v", err)
+							}
+							if strings.TrimSpace(string(data)) != "from-container" {
+								t.Fatalf("host content = %q, want %q", strings.TrimSpace(string(data)), "from-container")
+							}
+							// The host user must retain ownership: it can still
+							// overwrite the file the container created. A mount mode
+							// that chowned the tree to a subuid (e.g. dropping
+							// keep-id in favor of ":U") would make this fail with
+							// EACCES.
+							if err := os.WriteFile(filepath.Join(hostRW, "written.txt"), []byte("from-host\n"), 0o600); err != nil {
+								t.Fatalf("host cannot overwrite container-created file (mount lost host ownership): %v", err)
+							}
+						})
+
+						t.Run("readonly", func(t *testing.T) {
+							out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "cat /home/user/mnt-ro/seed.txt"))
+							if err != nil {
+								t.Fatalf("read read-only mount: %v\n%s", err, out)
+							}
+							if !strings.Contains(out, "ro-seed") {
+								t.Fatalf("read-only mount read = %q, want to contain %q", out, "ro-seed")
+							}
+							// A write must be rejected by the read-only mount and
+							// must not leak to the host.
+							if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "printf x > /home/user/mnt-ro/blocked.txt")); err == nil {
+								t.Fatal("write to read-only mount succeeded, want failure")
+							}
+							if _, err := os.Stat(filepath.Join(hostRO, "blocked.txt")); !os.IsNotExist(err) {
+								t.Fatalf("read-only mount leaked a write to the host: err=%v", err)
 							}
 						})
 					})
 
-					t.Run("file_io", func(t *testing.T) {
-						if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "echo hello > /tmp/smoke-test && cat /tmp/smoke-test")); err != nil {
-							t.Fatalf("file I/O: %v", err)
+					t.Run("nested", func(t *testing.T) {
+						if !nestedOK {
+							t.Skip("skipping: nested newuidmap fails with rootless podman (user namespace stacking)")
 						}
+						ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-nested", true, sharedCaches...)
+
+						t.Run("version", func(t *testing.T) {
+							out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "podman version --format '{{.Version}}'"))
+							if err != nil {
+								t.Fatalf("podman version: %v", err)
+							}
+							if out == "" {
+								t.Fatal("podman returned empty version")
+							} else {
+								t.Logf("nested podman version: %s", out)
+							}
+						})
+
+						t.Run("info", func(t *testing.T) {
+							out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "podman info --format '{{.Host.RemoteSocket.Path}}'"))
+							if err != nil {
+								t.Fatalf("podman info: %v", err)
+							}
+							t.Logf("nested podman socket: %s", out)
+						})
+
+						t.Run("run_alpine", func(t *testing.T) {
+							subCtx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+							t.Cleanup(cancel)
+							out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman run --rm docker.io/alpine:latest echo hello-from-nested-podman"))
+							if err != nil {
+								t.Fatalf("podman run alpine: %v", err)
+							}
+							if out != "hello-from-nested-podman" {
+								t.Fatalf("expected 'hello-from-nested-podman', got %q", out)
+							}
+							t.Logf("nested podman run: %s", out)
+						})
+
+						t.Run("run_alpine_id", func(t *testing.T) {
+							subCtx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+							t.Cleanup(cancel)
+							out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman run --rm docker.io/alpine:latest id -u"))
+							if err != nil {
+								t.Fatalf("podman run id: %v", err)
+							}
+							got := strings.TrimSpace(out)
+							if got != "0" {
+								t.Logf("nested container UID: %s (may be 0 via user namespace)", got)
+							}
+						})
+
+						t.Run("pull_busybox", func(t *testing.T) {
+							subCtx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+							t.Cleanup(cancel)
+							out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman pull docker.io/busybox:latest"))
+							if err != nil {
+								t.Fatalf("podman pull busybox: %v", err)
+							}
+							t.Logf("pull output: %s", out)
+						})
+
+						t.Run("run_busybox", func(t *testing.T) {
+							subCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+							t.Cleanup(cancel)
+							out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman run --rm docker.io/busybox:latest echo ok"))
+							if err != nil {
+								t.Fatalf("podman run busybox: %v", err)
+							}
+							if out != "ok" {
+								t.Fatalf("expected 'ok', got %q", out)
+							}
+						})
 					})
 
-					t.Run("timezone", func(t *testing.T) {
-						// The host /etc/localtime mount must not follow a symlink and
-						// clobber /usr/share/zoneinfo/Etc/UTC.
-						out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "TZ=UTC date +%z"))
-						if err != nil {
-							t.Fatalf("TZ=UTC date: %v", err)
+					t.Run("lifecycle", func(t *testing.T) {
+						ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-lifecycle", false, sharedCaches...)
+
+						// Verify Status returns "running" after launch.
+						if s := ct.Status(t.Context()); s != "running" {
+							t.Fatalf("Status after launch: expected 'running', got %q", s)
 						}
-						if out != "+0000" {
-							t.Fatalf("TZ=UTC date +%%z = %q, want +0000", out)
+
+						if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "echo persisted > /tmp/smoke-test")); err != nil {
+							t.Fatalf("write file: %v", err)
+						}
+
+						t.Log("stopping container ...")
+						if err := ct.Stop(t.Context()); err != nil {
+							t.Fatalf("Stop: %v", err)
+						}
+
+						// Verify Status returns "exited" after stop.
+						if s := ct.Status(t.Context()); s != "exited" {
+							t.Fatalf("Status after stop: expected 'exited', got %q", s)
+						}
+
+						t.Log("reviving container (like md start on stopped container) ...")
+						if err := ct.Revive(t.Context(), io.Discard, io.Discard, &ReviveOpts{}); err != nil {
+							t.Fatalf("Revive: %v", err)
+						}
+
+						// Verify Status returns "running" after revive.
+						if s := ct.Status(t.Context()); s != "running" {
+							t.Fatalf("Status after revive: expected 'running', got %q", s)
+						}
+
+						// Verify SSH works and container state is preserved.
+						out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "cat /tmp/smoke-test"))
+						if err != nil {
+							t.Fatalf("read file after revive: %v", err)
+						}
+						if got := strings.TrimSpace(out); got != "persisted" {
+							t.Fatalf("expected 'persisted', got %q", got)
 						}
 					})
+				})
 
-					t.Run("list", func(t *testing.T) {
-						list, err := client.List(t.Context())
-						if err != nil {
-							t.Fatalf("List: %v", err)
+				t.Run("repo_workflow", func(t *testing.T) {
+					repo := createSmokeGitRepo(t)
+					cp := "/home/user/src/smoke-" + rt + "-repo"
+					ct := launchSmokeRepoContainer(t, t.Context(), client, baseImage, sharedCaches, &Repo{
+						GitRoot:       repo,
+						Branches:      []string{"main"},
+						ContainerPath: cp,
+					})
+
+					t.Run("origin_refs", func(t *testing.T) {
+						mainCommit := runSmokeGit(t, t.Context(), repo, "rev-parse", "refs/remotes/origin/main")
+						assertSmokeContainerGitRef(t, ct, cp, "refs/remotes/origin/main", mainCommit)
+						assertSmokeContainerGitRefMissing(t, ct, cp, containerIncomingRefPrefix+"main")
+						assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/host/main")
+						assertSmokeContainerGitRefMissing(t, ct, cp, "base")
+						assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/origin/HEAD")
+						assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/host/HEAD")
+					})
+
+					t.Run("push_pull", func(t *testing.T) {
+						if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("local-push\n"), 0o600); err != nil {
+							t.Fatalf("write local README.md: %v", err)
 						}
-						var found *Container
-						for _, c := range list {
-							if c.Name == ct.Name {
-								found = c
-								break
+						runSmokeGit(t, t.Context(), repo, "commit", "-q", "-am", "local push")
+
+						backupBranch, err := ct.Push(t.Context(), io.Discard, io.Discard, RepoTarget{})
+						if err != nil {
+							t.Fatalf("Push: %v", err)
+						}
+						if backupBranch != "" {
+							t.Fatalf("backup branch = %q, want none for fast-forward", backupBranch)
+						}
+						out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "cat "+shellQuote(cp+"/README.md")))
+						if err != nil {
+							t.Fatalf("read pushed README.md: %v", err)
+						}
+						if got := strings.TrimSpace(out); got != "local-push" {
+							t.Fatalf("container README.md = %q, want local-push", got)
+						}
+						assertSmokeContainerNoDiff(t, ct, RepoTarget{})
+
+						if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "printf 'container-pull\n' > "+shellQuote(cp+"/README.md"))); err != nil {
+							t.Fatalf("write container README.md: %v", err)
+						}
+						if err := ct.Pull(t.Context(), io.Discard, io.Discard, RepoTarget{}, nil); err != nil {
+							t.Fatalf("Pull: %v", err)
+						}
+						data, err := os.ReadFile(filepath.Join(repo, "README.md")) //nolint:gosec // repo is a test temp dir.
+						if err != nil {
+							t.Fatalf("read local README.md: %v", err)
+						}
+						if got := strings.TrimSpace(string(data)); got != "container-pull" {
+							t.Fatalf("local README.md = %q, want container-pull", got)
+						}
+						if got := runSmokeGit(t, t.Context(), repo, "status", "--short"); got != "" {
+							t.Fatalf("local repo is dirty after Pull:\n%s", got)
+						}
+						assertSmokeContainerNoDiff(t, ct, RepoTarget{})
+					})
+
+					t.Run("fork", func(t *testing.T) {
+						staleForkName := containerName(sanitizeDockerName(filepath.Base(cp)), "main-0")
+						removeSmokeContainerIfPresent(t, t.Context(), client, staleForkName)
+						removeSmokeImageIfPresent(t, t.Context(), client, "md-fork-"+ct.Name)
+						t.Cleanup(func() {
+							cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+							defer cancel()
+							removeSmokeImageIfPresent(t, cleanupCtx, client, "md-fork-"+ct.Name)
+						})
+
+						if _, err := client.Runtime.Run(t.Context(), "", "exec", "--user", "0:0", ct.Name, "touch", "/tmp/fork-root-owned"); err != nil {
+							t.Fatalf("prepare root-owned symlink target: %v", err)
+						}
+						prepareForkCmd := "printf snapshot > /tmp/fork-marker" +
+							" && mkdir /home/user/fork-links" +
+							" && printf target > /home/user/fork-links/target" +
+							" && ln -s target /home/user/fork-links/valid" +
+							" && ln -s missing /home/user/fork-links/dangling" +
+							" && ln -s /tmp/fork-root-owned /home/user/fork-links/external" +
+							" && cd " + shellQuote(cp) +
+							" && printf 'fork-committed\n' > fork-committed.txt" +
+							" && git add fork-committed.txt" +
+							" && git commit -q -m 'fork committed'" +
+							" && printf 'fork-uncommitted\n' > README.md"
+						if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, prepareForkCmd)); err != nil {
+							t.Fatalf("prepare source for Fork: %v", err)
+						}
+
+						if err := ct.Stop(t.Context()); err != nil {
+							t.Fatalf("stop source before Fork: %v", err)
+						}
+						if got := ct.Status(t.Context()); got != "exited" {
+							t.Fatalf("source state after Stop = %q, want exited", got)
+						}
+						sourceStartedAt, err := client.Runtime.Run(t.Context(), "", "inspect", "--format", "{{.State.StartedAt}}", ct.Name)
+						if err != nil {
+							t.Fatalf("inspect source start time: %v", err)
+						}
+
+						var forkStdout, forkStderr strings.Builder
+						mounts, err := ct.AgentMounts(slices.Collect(maps.Values(HarnessMounts))...)
+						if err != nil {
+							t.Fatalf("AgentMounts: %v", err)
+						}
+						// Add a brand-new repo (not in the source container) at an explicit
+						// container path to exercise ForkRepo.ContainerPath.
+						extraRepo := createSmokeGitRepo(t)
+						extraMountedPath := "/home/user/src/smoke-" + rt + "-fork-extra"
+						fork, err := ct.Fork(t.Context(), &forkStdout, &forkStderr, &ForkOpts{
+							Repos: []ForkRepo{
+								{GitRoot: repo, SourceBranches: ct.Repos[0].Branches, DestPrimary: "main-0"},
+								{GitRoot: extraRepo, SourceBranches: []string{"main"}, ContainerPath: extraMountedPath, DestPrimary: "extra-0"},
+							},
+							Quiet:   true,
+							Mounts:  mounts,
+							MaxCPUs: DefaultMaxCPUs,
+						})
+						if err != nil {
+							state, stateErr := client.Runtime.Run(t.Context(), "", "inspect", "--format", "{{json .State}}", staleForkName)
+							if stateErr != nil {
+								state = fmt.Sprintf("inspect state failed: %v", stateErr)
+							}
+							logs, logsErr := client.Runtime.Run(t.Context(), "", "logs", staleForkName)
+							if logsErr != nil {
+								logs = fmt.Sprintf("logs failed: %v", logsErr)
+							}
+							sshDiag, sshDiagErr := client.Runtime.Run(t.Context(), "", "exec", staleForkName, "bash", "-lc", strings.Join([]string{
+								"stat -c '%U:%G %a %n' /home/user /home/user/.ssh /home/user/.ssh/authorized_keys /etc/ssh/ssh_host_ed25519_key 2>&1",
+								"pgrep -a sshd 2>&1 || true",
+								"tail -120 /var/log/auth.log 2>&1 || true",
+								"/usr/sbin/sshd -T 2>&1 | head -80 || true",
+							}, "; "))
+							if sshDiagErr != nil {
+								sshDiag = fmt.Sprintf("ssh diagnostics failed: %v", sshDiagErr)
+							}
+							t.Fatalf("Fork: %v\nstdout:\n%s\nstderr:\n%s\nstate:\n%s\nlogs:\n%s\nssh diagnostics:\n%s", err, forkStdout.String(), forkStderr.String(), state, logs, sshDiag)
+						}
+						t.Cleanup(func() {
+							cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+							defer cancel()
+							if err := fork.Purge(cleanupCtx, io.Discard, io.Discard); err != nil {
+								t.Logf("cleanup %s: %v", fork.Name, err)
+							}
+						})
+
+						if _, err := client.Runtime.Run(t.Context(), "", "image", "inspect", "md-fork-"+ct.Name); err == nil {
+							t.Fatalf("temporary fork snapshot tag md-fork-%s still exists", ct.Name)
+						}
+						links, err := fork.runCmd(t.Context(), "", fork.SSHCommand(nil, "stat -c '%U:%G' /home/user/fork-links/{target,valid,dangling,external} /tmp/fork-root-owned && readlink /home/user/fork-links/{valid,dangling,external}"))
+						if err != nil {
+							t.Fatalf("inspect fork symlinks: %v", err)
+						}
+						if want := strings.Repeat("user:user\n", 4) + "root:root\ntarget\nmissing\n/tmp/fork-root-owned"; links != want {
+							t.Fatalf("fork symlink ownership and targets = %q, want %q", links, want)
+						}
+
+						if got := ct.Status(t.Context()); got != "exited" {
+							t.Fatalf("source state after Fork = %q, want exited", got)
+						}
+						if got, err := client.Runtime.Run(t.Context(), "", "inspect", "--format", "{{.State.StartedAt}}", ct.Name); err != nil {
+							t.Fatalf("inspect source start time after Fork: %v", err)
+						} else if got != sourceStartedAt {
+							t.Fatalf("source start time changed from %q to %q", sourceStartedAt, got)
+						}
+
+						if len(fork.Repos) != 2 {
+							t.Fatalf("fork repos = %d, want 2", len(fork.Repos))
+						}
+						if fork.Repos[0].Branches[0] != "main-0" {
+							t.Fatalf("fork branch = %q, want main-0", fork.Repos[0].Branches[0])
+						}
+						if fork.Repos[1].ContainerPath != extraMountedPath {
+							t.Fatalf("fork extra repo path = %q, want %q", fork.Repos[1].ContainerPath, extraMountedPath)
+						}
+						if got := runSmokeGit(t, t.Context(), repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "main-0@{upstream}"); got != "origin/main" {
+							t.Fatalf("host fork upstream = %q, want origin/main", got)
+						}
+						out, err := fork.runCmd(t.Context(), "", fork.SSHCommand(nil, "cat /tmp/fork-marker && printf '\n' && git -C "+shellQuote(cp)+" branch --show-current && git -C "+shellQuote(cp)+" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' && cat "+shellQuote(cp+"/fork-committed.txt")+" && cat "+shellQuote(cp+"/README.md")+" && git -C "+shellQuote(cp)+" diff --name-only "+shellQuote(containerSyncRefPrefix+"main-0")))
+						if err != nil {
+							t.Fatalf("inspect fork: %v", err)
+						}
+						for _, want := range []string{"snapshot", "main-0", "origin/main", "fork-committed", "fork-uncommitted", "README.md"} {
+							if !strings.Contains(out, want) {
+								t.Fatalf("fork output missing %q:\n%s", want, out)
 							}
 						}
-						if found == nil {
-							t.Fatalf("container %s not found in list output", ct.Name)
+						// The extra repo was initialized at its explicit ContainerPath, on its
+						// own branch, with the pushed content.
+						extraOut, err := fork.runCmd(t.Context(), "", fork.SSHCommand(nil, "git -C "+shellQuote(extraMountedPath)+" branch --show-current && cat "+shellQuote(extraMountedPath+"/README.md")))
+						if err != nil {
+							t.Fatalf("inspect fork extra repo at %s: %v", extraMountedPath, err)
 						}
-						if found.SSHPort <= 0 {
-							t.Errorf("SSHPort is %d, expected positive", found.SSHPort)
-						} else {
-							t.Logf("SSHPort=%d", found.SSHPort)
+						for _, want := range []string{"extra-0", "initial"} {
+							if !strings.Contains(extraOut, want) {
+								t.Fatalf("fork extra repo output missing %q:\n%s", want, extraOut)
+							}
 						}
-						if found.VNCPort > 0 {
-							t.Logf("VNCPort=%d", found.VNCPort)
-						}
-						if found.Sudo != ct.Sudo {
-							t.Errorf("Sudo = %v, want %v", found.Sudo, ct.Sudo)
-						}
-						t.Logf("Sudo=%v", found.Sudo)
 					})
 				})
 
-				t.Run("mounts", func(t *testing.T) {
-					// Bind-mount two host directories: one writable, one
-					// read-only. This guards the runtime -v mount contract,
-					// which is distinct from cache injection (caches are
-					// COPYed into the image at build time, not mounted). The
-					// unprivileged "user" account must read and write a
-					// writable mount while the host keeps ownership of the
-					// files, and a read-only mount must be readable but reject
-					// writes. Under rootless podman this depends on
-					// --userns=keep-id mapping the host user to "user".
-					//
-					// The mount directories are left host-user-owned at 0700,
-					// mirroring how AgentMounts exposes the host's real config
-					// dirs (e.g. ~/.claude), so the test exercises the actual
-					// invariant rather than a permissive world-writable dir.
-					hostRW := t.TempDir()
-					hostRO := t.TempDir()
-					if err := os.WriteFile(filepath.Join(hostRW, "seed.txt"), []byte("rw-seed\n"), 0o600); err != nil {
-						t.Fatalf("seed writable mount: %v", err)
-					}
-					if err := os.WriteFile(filepath.Join(hostRO, "seed.txt"), []byte("ro-seed\n"), 0o600); err != nil {
-						t.Fatalf("seed read-only mount: %v", err)
-					}
-
-					ct, err := client.Container()
+				t.Run("run_apply_patch", func(t *testing.T) {
+					repo := createSmokeGitRepo(t)
+					runSmokeMD(t, binary, client,
+						"run",
+						"-image", baseImage,
+						"-repo", repo,
+						"-branch", "main",
+						"-no-caches",
+						"-cache", smokeCacheSource+":/home/user/.cache/smoke",
+						"-apply-patch",
+						"bash", "-c", "echo foo > bar.txt",
+					)
+					data, err := os.ReadFile(filepath.Join(repo, "bar.txt")) //nolint:gosec // repo is a test temp dir.
 					if err != nil {
-						t.Fatalf("Container: %v", err)
+						t.Fatalf("read applied file: %v", err)
 					}
-					ct.Name = "md-smoke-" + rt + "-mounts"
-					removeSmokeContainerIfPresent(t, t.Context(), client, ct.Name)
-					opts := &StartOpts{
-						BaseImage: baseImage,
-						Quiet:     true,
-						Caches:    sharedCaches,
-						Mounts: []Mount{
-							{HostPath: hostRW, ContainerPath: "/home/user/mnt-rw"},
-							{HostPath: hostRO, ContainerPath: "/home/user/mnt-ro", ReadOnly: true},
-						},
+					if got := strings.TrimSpace(string(data)); got != "foo" {
+						t.Fatalf("bar.txt = %q, want foo", got)
 					}
-					if err := ct.Launch(t.Context(), os.Stdout, os.Stderr, opts); err != nil {
-						t.Fatalf("Launch: %v", err)
-					}
-					t.Cleanup(func() {
-						cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
-						defer cancel()
-						if err := ct.Purge(cleanupCtx, io.Discard, io.Discard); err != nil {
-							t.Logf("cleanup %s: %v", ct.Name, err)
-						}
-					})
-					if _, err := ct.Connect(t.Context(), io.Discard, io.Discard, opts); err != nil {
-						t.Fatalf("Connect: %v", err)
-					}
-
-					t.Run("writable", func(t *testing.T) {
-						// Read the host-seeded file and write a new one, all as
-						// the unprivileged "user" account.
-						writeCmd := `test "$(id -un)" = user || { echo "unexpected user: $(id -un)"; exit 1; }`
-						if rootlessRuntime {
-							writeCmd += ` && test "$(id -u)" = 1000 || { echo "unexpected uid: $(id -u)"; exit 1; }`
-						}
-						writeCmd += ` && cat /home/user/mnt-rw/seed.txt` +
-							` && printf 'from-container\n' > /home/user/mnt-rw/written.txt`
-						out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, writeCmd))
-						if err != nil {
-							t.Fatalf("read+write writable mount: %v\n%s", err, out)
-						}
-						if !strings.Contains(out, "rw-seed") {
-							t.Fatalf("writable mount read = %q, want to contain %q", out, "rw-seed")
-						}
-						// The container's write must be visible back on the
-						// host with the expected content.
-						data, err := os.ReadFile(filepath.Join(hostRW, "written.txt")) //nolint:gosec // hostRW is a test temp dir.
-						if err != nil {
-							t.Fatalf("read container-written file on host: %v", err)
-						}
-						if strings.TrimSpace(string(data)) != "from-container" {
-							t.Fatalf("host content = %q, want %q", strings.TrimSpace(string(data)), "from-container")
-						}
-						// The host user must retain ownership: it can still
-						// overwrite the file the container created. A mount mode
-						// that chowned the tree to a subuid (e.g. dropping
-						// keep-id in favor of ":U") would make this fail with
-						// EACCES.
-						if err := os.WriteFile(filepath.Join(hostRW, "written.txt"), []byte("from-host\n"), 0o600); err != nil {
-							t.Fatalf("host cannot overwrite container-created file (mount lost host ownership): %v", err)
-						}
-					})
-
-					t.Run("readonly", func(t *testing.T) {
-						out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "cat /home/user/mnt-ro/seed.txt"))
-						if err != nil {
-							t.Fatalf("read read-only mount: %v\n%s", err, out)
-						}
-						if !strings.Contains(out, "ro-seed") {
-							t.Fatalf("read-only mount read = %q, want to contain %q", out, "ro-seed")
-						}
-						// A write must be rejected by the read-only mount and
-						// must not leak to the host.
-						if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "printf x > /home/user/mnt-ro/blocked.txt")); err == nil {
-							t.Fatal("write to read-only mount succeeded, want failure")
-						}
-						if _, err := os.Stat(filepath.Join(hostRO, "blocked.txt")); !os.IsNotExist(err) {
-							t.Fatalf("read-only mount leaked a write to the host: err=%v", err)
-						}
-					})
-				})
-
-				t.Run("nested", func(t *testing.T) {
-					if !nestedOK {
-						t.Skip("skipping: nested newuidmap fails with rootless podman (user namespace stacking)")
-					}
-					ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-nested", true, sharedCaches...)
-
-					t.Run("version", func(t *testing.T) {
-						out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "podman version --format '{{.Version}}'"))
-						if err != nil {
-							t.Fatalf("podman version: %v", err)
-						}
-						if out == "" {
-							t.Fatal("podman returned empty version")
-						} else {
-							t.Logf("nested podman version: %s", out)
-						}
-					})
-
-					t.Run("info", func(t *testing.T) {
-						out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "podman info --format '{{.Host.RemoteSocket.Path}}'"))
-						if err != nil {
-							t.Fatalf("podman info: %v", err)
-						}
-						t.Logf("nested podman socket: %s", out)
-					})
-
-					t.Run("run_alpine", func(t *testing.T) {
-						subCtx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
-						t.Cleanup(cancel)
-						out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman run --rm docker.io/alpine:latest echo hello-from-nested-podman"))
-						if err != nil {
-							t.Fatalf("podman run alpine: %v", err)
-						}
-						if out != "hello-from-nested-podman" {
-							t.Fatalf("expected 'hello-from-nested-podman', got %q", out)
-						}
-						t.Logf("nested podman run: %s", out)
-					})
-
-					t.Run("run_alpine_id", func(t *testing.T) {
-						subCtx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
-						t.Cleanup(cancel)
-						out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman run --rm docker.io/alpine:latest id -u"))
-						if err != nil {
-							t.Fatalf("podman run id: %v", err)
-						}
-						got := strings.TrimSpace(out)
-						if got != "0" {
-							t.Logf("nested container UID: %s (may be 0 via user namespace)", got)
-						}
-					})
-
-					t.Run("pull_busybox", func(t *testing.T) {
-						subCtx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-						t.Cleanup(cancel)
-						out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman pull docker.io/busybox:latest"))
-						if err != nil {
-							t.Fatalf("podman pull busybox: %v", err)
-						}
-						t.Logf("pull output: %s", out)
-					})
-
-					t.Run("run_busybox", func(t *testing.T) {
-						subCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-						t.Cleanup(cancel)
-						out, err := ct.runCmd(subCtx, "", ct.SSHCommand(nil, "podman run --rm docker.io/busybox:latest echo ok"))
-						if err != nil {
-							t.Fatalf("podman run busybox: %v", err)
-						}
-						if out != "ok" {
-							t.Fatalf("expected 'ok', got %q", out)
-						}
-					})
-				})
-
-				t.Run("lifecycle", func(t *testing.T) {
-					ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-lifecycle", false, sharedCaches...)
-
-					// Verify Status returns "running" after launch.
-					if s := ct.Status(t.Context()); s != "running" {
-						t.Fatalf("Status after launch: expected 'running', got %q", s)
-					}
-
-					if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "echo persisted > /tmp/smoke-test")); err != nil {
-						t.Fatalf("write file: %v", err)
-					}
-
-					t.Log("stopping container ...")
-					if err := ct.Stop(t.Context()); err != nil {
-						t.Fatalf("Stop: %v", err)
-					}
-
-					// Verify Status returns "exited" after stop.
-					if s := ct.Status(t.Context()); s != "exited" {
-						t.Fatalf("Status after stop: expected 'exited', got %q", s)
-					}
-
-					t.Log("reviving container (like md start on stopped container) ...")
-					if err := ct.Revive(t.Context(), io.Discard, io.Discard, &ReviveOpts{}); err != nil {
-						t.Fatalf("Revive: %v", err)
-					}
-
-					// Verify Status returns "running" after revive.
-					if s := ct.Status(t.Context()); s != "running" {
-						t.Fatalf("Status after revive: expected 'running', got %q", s)
-					}
-
-					// Verify SSH works and container state is preserved.
-					out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "cat /tmp/smoke-test"))
-					if err != nil {
-						t.Fatalf("read file after revive: %v", err)
-					}
-					if got := strings.TrimSpace(out); got != "persisted" {
-						t.Fatalf("expected 'persisted', got %q", got)
+					if got := runSmokeGit(t, t.Context(), repo, "status", "--short"); got != "" {
+						t.Fatalf("local repo is dirty after md run -apply-patch:\n%s", got)
 					}
 				})
-			})
 
-			t.Run("repo_workflow", func(t *testing.T) {
-				repo := createSmokeGitRepo(t)
-				cp := "/home/user/src/smoke-" + rt + "-repo"
-				ct := launchSmokeRepoContainer(t, t.Context(), client, baseImage, sharedCaches, &Repo{
-					GitRoot:       repo,
-					Branches:      []string{"main"},
-					ContainerPath: cp,
+				t.Run("diff_rebase_in_progress", func(t *testing.T) {
+					repo := createSmokeGitRepo(t)
+					cp := "/home/user/src/smoke-" + rt + "-rebase"
+					ct := launchSmokeRepoContainer(t, t.Context(), client, baseImage, sharedCaches, &Repo{
+						GitRoot:       repo,
+						Branches:      []string{"main"},
+						ContainerPath: cp,
+					})
+
+					prepareRebaseCmd := strings.Join([]string{
+						"cd " + shellQuote(cp),
+						"git config user.name 'Smoke Test'",
+						"git config user.email smoke@example.invalid",
+						"git checkout -q -b rebase-target",
+						"printf 'target\n' > README.md",
+						"git commit -q -am target",
+						"git checkout -q main",
+						"printf 'container\n' > README.md",
+						"git commit -q -am container",
+						"if git rebase rebase-target >/tmp/md-rebase.out 2>/tmp/md-rebase.err; then echo 'rebase unexpectedly succeeded' >&2; exit 1; fi",
+						"test -s .git/rebase-merge/head-name",
+					}, " && ")
+					if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, prepareRebaseCmd)); err != nil {
+						t.Fatalf("prepare in-progress rebase: %v", err)
+					}
+
+					out := runSmokeMD(t, binary, client,
+						"diff",
+						"-repo", repo,
+						"-branch", "main",
+						"--name-only",
+					)
+					if got := strings.TrimSpace(out); got != "README.md" {
+						t.Fatalf("md diff --name-only = %q, want README.md", got)
+					}
 				})
 
-				t.Run("origin_refs", func(t *testing.T) {
-					mainCommit := runSmokeGit(t, t.Context(), repo, "rev-parse", "refs/remotes/origin/main")
-					assertSmokeContainerGitRef(t, ct, cp, "refs/remotes/origin/main", mainCommit)
-					assertSmokeContainerGitRefMissing(t, ct, cp, containerIncomingRefPrefix+"main")
-					assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/host/main")
+				t.Run("repo_remote_refs_non_default_base_branch", func(t *testing.T) {
+					repo := createSmokeGitRepoWithRemote(t, "upstream", "release", "feature", true)
+					cp := "/home/user/src/smoke-" + rt + "-non-default-base"
+					ct := launchSmokeRepoContainer(t, t.Context(), client, baseImage, sharedCaches, &Repo{
+						GitRoot:       repo,
+						Branches:      []string{"feature"},
+						ContainerPath: cp,
+					})
+
+					releaseCommit := runSmokeGit(t, t.Context(), repo, "rev-parse", "refs/remotes/upstream/release")
+					upstreamFeatureCommit := runSmokeGit(t, t.Context(), repo, "rev-parse", "refs/remotes/upstream/feature")
+					localFeatureCommit := runSmokeGit(t, t.Context(), repo, "rev-parse", "feature")
+					assertSmokeContainerGitRef(t, ct, cp, "refs/remotes/upstream/release", releaseCommit)
+					assertSmokeContainerGitRef(t, ct, cp, "refs/remotes/upstream/feature", upstreamFeatureCommit)
+					assertSmokeContainerGitRefMissing(t, ct, cp, containerIncomingRefPrefix+"release")
+					assertSmokeContainerGitRefMissing(t, ct, cp, containerIncomingRefPrefix+"feature")
+					assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/host/release")
+					assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/host/feature")
+					assertSmokeContainerGitRef(t, ct, cp, "feature", localFeatureCommit)
 					assertSmokeContainerGitRefMissing(t, ct, cp, "base")
-					assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/origin/HEAD")
+					if upstreamFeatureCommit == localFeatureCommit {
+						t.Fatal("test setup error: upstream feature equals local feature; expected an unpushed commit")
+					}
+					assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/upstream/HEAD")
+					assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/origin/release")
 					assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/host/HEAD")
 				})
 
-				t.Run("push_pull", func(t *testing.T) {
-					if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("local-push\n"), 0o600); err != nil {
-						t.Fatalf("write local README.md: %v", err)
-					}
-					runSmokeGit(t, t.Context(), repo, "commit", "-q", "-am", "local push")
+				// Verify the cache baked into the shared specialized image.
+				t.Run("cache", func(t *testing.T) {
+					ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-cache", false, sharedCaches...)
 
-					backupBranch, err := ct.Push(t.Context(), io.Discard, io.Discard, RepoTarget{})
+					out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "cat /home/user/.cache/smoke/hello.txt"))
 					if err != nil {
-						t.Fatalf("Push: %v", err)
+						t.Fatalf("read cached file: %v", err)
 					}
-					if backupBranch != "" {
-						t.Fatalf("backup branch = %q, want none for fast-forward", backupBranch)
+					if got := strings.TrimSpace(out); got != "cache-works" {
+						t.Fatalf("expected 'cache-works', got %q", got)
 					}
-					out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "cat "+shellQuote(cp+"/README.md")))
-					if err != nil {
-						t.Fatalf("read pushed README.md: %v", err)
-					}
-					if got := strings.TrimSpace(out); got != "local-push" {
-						t.Fatalf("container README.md = %q, want local-push", got)
-					}
-					assertSmokeContainerNoDiff(t, ct, RepoTarget{})
-
-					if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "printf 'container-pull\n' > "+shellQuote(cp+"/README.md"))); err != nil {
-						t.Fatalf("write container README.md: %v", err)
-					}
-					if err := ct.Pull(t.Context(), io.Discard, io.Discard, RepoTarget{}, nil); err != nil {
-						t.Fatalf("Pull: %v", err)
-					}
-					data, err := os.ReadFile(filepath.Join(repo, "README.md")) //nolint:gosec // repo is a test temp dir.
-					if err != nil {
-						t.Fatalf("read local README.md: %v", err)
-					}
-					if got := strings.TrimSpace(string(data)); got != "container-pull" {
-						t.Fatalf("local README.md = %q, want container-pull", got)
-					}
-					if got := runSmokeGit(t, t.Context(), repo, "status", "--short"); got != "" {
-						t.Fatalf("local repo is dirty after Pull:\n%s", got)
-					}
-					assertSmokeContainerNoDiff(t, ct, RepoTarget{})
+					t.Log("cache injection works")
 				})
 
-				t.Run("fork", func(t *testing.T) {
-					staleForkName := containerName(sanitizeDockerName(filepath.Base(cp)), "main-0")
-					removeSmokeContainerIfPresent(t, t.Context(), client, staleForkName)
-					removeSmokeImageIfPresent(t, t.Context(), client, "md-fork-"+ct.Name)
-					t.Cleanup(func() {
-						cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
-						defer cancel()
-						removeSmokeImageIfPresent(t, cleanupCtx, client, "md-fork-"+ct.Name)
-					})
+				// Clean rebuild test: independent, runs in parallel.
+				t.Run("build_image", func(t *testing.T) {
+					t.Parallel()
+					if testing.Short() {
+						t.Skip("skipping: clean rebuild in short mode")
+					}
+					subCtx, cancel := context.WithTimeout(t.Context(), 45*time.Minute)
+					t.Cleanup(cancel)
 
-					if _, err := client.Runtime.Run(t.Context(), "", "exec", "--user", "0:0", ct.Name, "touch", "/tmp/fork-root-owned"); err != nil {
-						t.Fatalf("prepare root-owned symlink target: %v", err)
-					}
-					prepareForkCmd := "printf snapshot > /tmp/fork-marker" +
-						" && mkdir /home/user/fork-links" +
-						" && printf target > /home/user/fork-links/target" +
-						" && ln -s target /home/user/fork-links/valid" +
-						" && ln -s missing /home/user/fork-links/dangling" +
-						" && ln -s /tmp/fork-root-owned /home/user/fork-links/external" +
-						" && cd " + shellQuote(cp) +
-						" && printf 'fork-committed\n' > fork-committed.txt" +
-						" && git add fork-committed.txt" +
-						" && git commit -q -m 'fork committed'" +
-						" && printf 'fork-uncommitted\n' > README.md"
-					if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, prepareForkCmd)); err != nil {
-						t.Fatalf("prepare source for Fork: %v", err)
-					}
-
-					if err := ct.Stop(t.Context()); err != nil {
-						t.Fatalf("stop source before Fork: %v", err)
-					}
-					if got := ct.Status(t.Context()); got != "exited" {
-						t.Fatalf("source state after Stop = %q, want exited", got)
-					}
-					sourceStartedAt, err := client.Runtime.Run(t.Context(), "", "inspect", "--format", "{{.State.StartedAt}}", ct.Name)
-					if err != nil {
-						t.Fatalf("inspect source start time: %v", err)
-					}
-
-					var forkStdout, forkStderr strings.Builder
-					mounts, err := ct.AgentMounts(slices.Collect(maps.Values(HarnessMounts))...)
-					if err != nil {
-						t.Fatalf("AgentMounts: %v", err)
-					}
-					// Add a brand-new repo (not in the source container) at an explicit
-					// container path to exercise ForkRepo.ContainerPath.
-					extraRepo := createSmokeGitRepo(t)
-					extraMountedPath := "/home/user/src/smoke-" + rt + "-fork-extra"
-					fork, err := ct.Fork(t.Context(), &forkStdout, &forkStderr, &ForkOpts{
-						Repos: []ForkRepo{
-							{GitRoot: repo, SourceBranches: ct.Repos[0].Branches, DestPrimary: "main-0"},
-							{GitRoot: extraRepo, SourceBranches: []string{"main"}, ContainerPath: extraMountedPath, DestPrimary: "extra-0"},
-						},
-						Quiet:   true,
-						Mounts:  mounts,
-						MaxCPUs: DefaultMaxCPUs,
-					})
-					if err != nil {
-						state, stateErr := client.Runtime.Run(t.Context(), "", "inspect", "--format", "{{json .State}}", staleForkName)
-						if stateErr != nil {
-							state = fmt.Sprintf("inspect state failed: %v", stateErr)
-						}
-						logs, logsErr := client.Runtime.Run(t.Context(), "", "logs", staleForkName)
-						if logsErr != nil {
-							logs = fmt.Sprintf("logs failed: %v", logsErr)
-						}
-						sshDiag, sshDiagErr := client.Runtime.Run(t.Context(), "", "exec", staleForkName, "bash", "-lc", strings.Join([]string{
-							"stat -c '%U:%G %a %n' /home/user /home/user/.ssh /home/user/.ssh/authorized_keys /etc/ssh/ssh_host_ed25519_key 2>&1",
-							"pgrep -a sshd 2>&1 || true",
-							"tail -120 /var/log/auth.log 2>&1 || true",
-							"/usr/sbin/sshd -T 2>&1 | head -80 || true",
-						}, "; "))
-						if sshDiagErr != nil {
-							sshDiag = fmt.Sprintf("ssh diagnostics failed: %v", sshDiagErr)
-						}
-						t.Fatalf("Fork: %v\nstdout:\n%s\nstderr:\n%s\nstate:\n%s\nlogs:\n%s\nssh diagnostics:\n%s", err, forkStdout.String(), forkStderr.String(), state, logs, sshDiag)
-					}
-					t.Cleanup(func() {
-						cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
-						defer cancel()
-						if err := fork.Purge(cleanupCtx, io.Discard, io.Discard); err != nil {
-							t.Logf("cleanup %s: %v", fork.Name, err)
-						}
-					})
-
-					if _, err := client.Runtime.Run(t.Context(), "", "image", "inspect", "md-fork-"+ct.Name); err == nil {
-						t.Fatalf("temporary fork snapshot tag md-fork-%s still exists", ct.Name)
-					}
-					links, err := fork.runCmd(t.Context(), "", fork.SSHCommand(nil, "stat -c '%U:%G' /home/user/fork-links/{target,valid,dangling,external} /tmp/fork-root-owned && readlink /home/user/fork-links/{valid,dangling,external}"))
-					if err != nil {
-						t.Fatalf("inspect fork symlinks: %v", err)
-					}
-					if want := strings.Repeat("user:user\n", 4) + "root:root\ntarget\nmissing\n/tmp/fork-root-owned"; links != want {
-						t.Fatalf("fork symlink ownership and targets = %q, want %q", links, want)
-					}
-
-					if got := ct.Status(t.Context()); got != "exited" {
-						t.Fatalf("source state after Fork = %q, want exited", got)
-					}
-					if got, err := client.Runtime.Run(t.Context(), "", "inspect", "--format", "{{.State.StartedAt}}", ct.Name); err != nil {
-						t.Fatalf("inspect source start time after Fork: %v", err)
-					} else if got != sourceStartedAt {
-						t.Fatalf("source start time changed from %q to %q", sourceStartedAt, got)
-					}
-
-					if len(fork.Repos) != 2 {
-						t.Fatalf("fork repos = %d, want 2", len(fork.Repos))
-					}
-					if fork.Repos[0].Branches[0] != "main-0" {
-						t.Fatalf("fork branch = %q, want main-0", fork.Repos[0].Branches[0])
-					}
-					if fork.Repos[1].ContainerPath != extraMountedPath {
-						t.Fatalf("fork extra repo path = %q, want %q", fork.Repos[1].ContainerPath, extraMountedPath)
-					}
-					if got := runSmokeGit(t, t.Context(), repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "main-0@{upstream}"); got != "origin/main" {
-						t.Fatalf("host fork upstream = %q, want origin/main", got)
-					}
-					out, err := fork.runCmd(t.Context(), "", fork.SSHCommand(nil, "cat /tmp/fork-marker && printf '\n' && git -C "+shellQuote(cp)+" branch --show-current && git -C "+shellQuote(cp)+" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' && cat "+shellQuote(cp+"/fork-committed.txt")+" && cat "+shellQuote(cp+"/README.md")+" && git -C "+shellQuote(cp)+" diff --name-only "+shellQuote(containerSyncRefPrefix+"main-0")))
-					if err != nil {
-						t.Fatalf("inspect fork: %v", err)
-					}
-					for _, want := range []string{"snapshot", "main-0", "origin/main", "fork-committed", "fork-uncommitted", "README.md"} {
-						if !strings.Contains(out, want) {
-							t.Fatalf("fork output missing %q:\n%s", want, out)
+					for _, img := range []string{"md-root-local", "md-user-local"} {
+						if hasImage(subCtx, client, img) {
+							t.Logf("removing existing image %s for clean build test", img)
+							removeSmokeImageIfPresent(t, subCtx, client, img)
 						}
 					}
-					// The extra repo was initialized at its explicit ContainerPath, on its
-					// own branch, with the pushed content.
-					extraOut, err := fork.runCmd(t.Context(), "", fork.SSHCommand(nil, "git -C "+shellQuote(extraMountedPath)+" branch --show-current && cat "+shellQuote(extraMountedPath+"/README.md")))
-					if err != nil {
-						t.Fatalf("inspect fork extra repo at %s: %v", extraMountedPath, err)
+
+					t.Log("building images from scratch ...")
+					if err := client.BuildImage(subCtx, os.Stdout, os.Stderr, PlatformDefault); err != nil {
+						t.Fatalf("BuildImage: %v", err)
 					}
-					for _, want := range []string{"extra-0", "initial"} {
-						if !strings.Contains(extraOut, want) {
-							t.Fatalf("fork extra repo output missing %q:\n%s", want, extraOut)
+
+					for _, img := range []string{"md-root-local", "md-user-local"} {
+						if !hasImage(subCtx, client, img) {
+							t.Errorf("image %s not found after build", img)
+						}
+					}
+
+					labels := []string{
+						"org.opencontainers.image.source",
+						"org.opencontainers.image.licenses",
+					}
+					for _, label := range labels {
+						out, err := client.Runtime.Run(subCtx, "", "image", "inspect", "--format",
+							fmt.Sprintf("{{index .Config.Labels %q}}", label), "md-user-local")
+						if err != nil {
+							t.Errorf("inspecting label %s: %v", label, err)
+						} else if out == "" || out == "<no value>" {
+							t.Errorf("label %s missing from md-user-local", label)
 						}
 					}
 				})
-			})
-
-			t.Run("run_apply_patch", func(t *testing.T) {
-				repo := createSmokeGitRepo(t)
-				runSmokeMD(t, binary, client,
-					"run",
-					"-image", baseImage,
-					"-repo", repo,
-					"-branch", "main",
-					"-no-caches",
-					"-cache", smokeCacheSource+":/home/user/.cache/smoke",
-					"-apply-patch",
-					"bash", "-c", "echo foo > bar.txt",
-				)
-				data, err := os.ReadFile(filepath.Join(repo, "bar.txt")) //nolint:gosec // repo is a test temp dir.
-				if err != nil {
-					t.Fatalf("read applied file: %v", err)
-				}
-				if got := strings.TrimSpace(string(data)); got != "foo" {
-					t.Fatalf("bar.txt = %q, want foo", got)
-				}
-				if got := runSmokeGit(t, t.Context(), repo, "status", "--short"); got != "" {
-					t.Fatalf("local repo is dirty after md run -apply-patch:\n%s", got)
-				}
-			})
-
-			t.Run("diff_rebase_in_progress", func(t *testing.T) {
-				repo := createSmokeGitRepo(t)
-				cp := "/home/user/src/smoke-" + rt + "-rebase"
-				ct := launchSmokeRepoContainer(t, t.Context(), client, baseImage, sharedCaches, &Repo{
-					GitRoot:       repo,
-					Branches:      []string{"main"},
-					ContainerPath: cp,
-				})
-
-				prepareRebaseCmd := strings.Join([]string{
-					"cd " + shellQuote(cp),
-					"git config user.name 'Smoke Test'",
-					"git config user.email smoke@example.invalid",
-					"git checkout -q -b rebase-target",
-					"printf 'target\n' > README.md",
-					"git commit -q -am target",
-					"git checkout -q main",
-					"printf 'container\n' > README.md",
-					"git commit -q -am container",
-					"if git rebase rebase-target >/tmp/md-rebase.out 2>/tmp/md-rebase.err; then echo 'rebase unexpectedly succeeded' >&2; exit 1; fi",
-					"test -s .git/rebase-merge/head-name",
-				}, " && ")
-				if _, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, prepareRebaseCmd)); err != nil {
-					t.Fatalf("prepare in-progress rebase: %v", err)
-				}
-
-				out := runSmokeMD(t, binary, client,
-					"diff",
-					"-repo", repo,
-					"-branch", "main",
-					"--name-only",
-				)
-				if got := strings.TrimSpace(out); got != "README.md" {
-					t.Fatalf("md diff --name-only = %q, want README.md", got)
-				}
-			})
-
-			t.Run("repo_remote_refs_non_default_base_branch", func(t *testing.T) {
-				repo := createSmokeGitRepoWithRemote(t, "upstream", "release", "feature", true)
-				cp := "/home/user/src/smoke-" + rt + "-non-default-base"
-				ct := launchSmokeRepoContainer(t, t.Context(), client, baseImage, sharedCaches, &Repo{
-					GitRoot:       repo,
-					Branches:      []string{"feature"},
-					ContainerPath: cp,
-				})
-
-				releaseCommit := runSmokeGit(t, t.Context(), repo, "rev-parse", "refs/remotes/upstream/release")
-				upstreamFeatureCommit := runSmokeGit(t, t.Context(), repo, "rev-parse", "refs/remotes/upstream/feature")
-				localFeatureCommit := runSmokeGit(t, t.Context(), repo, "rev-parse", "feature")
-				assertSmokeContainerGitRef(t, ct, cp, "refs/remotes/upstream/release", releaseCommit)
-				assertSmokeContainerGitRef(t, ct, cp, "refs/remotes/upstream/feature", upstreamFeatureCommit)
-				assertSmokeContainerGitRefMissing(t, ct, cp, containerIncomingRefPrefix+"release")
-				assertSmokeContainerGitRefMissing(t, ct, cp, containerIncomingRefPrefix+"feature")
-				assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/host/release")
-				assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/host/feature")
-				assertSmokeContainerGitRef(t, ct, cp, "feature", localFeatureCommit)
-				assertSmokeContainerGitRefMissing(t, ct, cp, "base")
-				if upstreamFeatureCommit == localFeatureCommit {
-					t.Fatal("test setup error: upstream feature equals local feature; expected an unpushed commit")
-				}
-				assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/upstream/HEAD")
-				assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/origin/release")
-				assertSmokeContainerGitRefMissing(t, ct, cp, "refs/remotes/host/HEAD")
-			})
-
-			// Verify the cache baked into the shared specialized image.
-			t.Run("cache", func(t *testing.T) {
-				ct := launchSmokeContainer(t, t.Context(), client, baseImage, rt+"-cache", false, sharedCaches...)
-
-				out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "cat /home/user/.cache/smoke/hello.txt"))
-				if err != nil {
-					t.Fatalf("read cached file: %v", err)
-				}
-				if got := strings.TrimSpace(out); got != "cache-works" {
-					t.Fatalf("expected 'cache-works', got %q", got)
-				}
-				t.Log("cache injection works")
-			})
-
-			// Clean rebuild test: independent, runs in parallel.
-			t.Run("build_image", func(t *testing.T) {
-				t.Parallel()
-				if testing.Short() {
-					t.Skip("skipping: clean rebuild in short mode")
-				}
-				subCtx, cancel := context.WithTimeout(t.Context(), 45*time.Minute)
-				t.Cleanup(cancel)
-
-				for _, img := range []string{"md-root-local", "md-user-local"} {
-					if hasImage(subCtx, client, img) {
-						t.Logf("removing existing image %s for clean build test", img)
-						removeSmokeImageIfPresent(t, subCtx, client, img)
-					}
-				}
-
-				t.Log("building images from scratch ...")
-				if err := client.BuildImage(subCtx, os.Stdout, os.Stderr, PlatformDefault); err != nil {
-					t.Fatalf("BuildImage: %v", err)
-				}
-
-				for _, img := range []string{"md-root-local", "md-user-local"} {
-					if !hasImage(subCtx, client, img) {
-						t.Errorf("image %s not found after build", img)
-					}
-				}
-
-				labels := []string{
-					"org.opencontainers.image.source",
-					"org.opencontainers.image.licenses",
-				}
-				for _, label := range labels {
-					out, err := client.Runtime.Run(subCtx, "", "image", "inspect", "--format",
-						fmt.Sprintf("{{index .Config.Labels %q}}", label), "md-user-local")
-					if err != nil {
-						t.Errorf("inspecting label %s: %v", label, err)
-					} else if out == "" || out == "<no value>" {
-						t.Errorf("label %s missing from md-user-local", label)
-					}
-				}
 			})
 
 			// Foreign base images: md must run on an image it does not control.
@@ -1363,28 +1396,26 @@ func TestSmoke(t *testing.T) {
 			// SSH however hostile the metadata it inherited, and an image that cannot
 			// carry md fails its own build, naming the missing capability.
 			t.Run("foreign_base", func(t *testing.T) {
-				if rt == "podman" {
-					// newSmokeClient gives Podman a private store. All preceding
-					// containers have been purged; release their base, mapped layers,
-					// build cache and untagged fork snapshots before installing agents
-					// in foreign images. build_image starts after this serial group.
-					if err := checkSmokePodmanStore(t.Context(), client); err != nil {
-						t.Fatal(err)
-					}
-					if out, err := client.Runtime.Run(t.Context(), "", "system", "prune", "--all", "--force"); err != nil {
-						t.Fatalf("prune isolated smoke store: %v\n%s", err, out)
-					}
-					client.invalidateImageBuildCache()
-				}
+				t.Parallel()
+				client := newSmokeClient(t, rt)
+				// A Client serializes its builds and launches through container
+				// creation, as one md process would. The metadata fixture's
+				// specialized build runs beside the reduced one on a second client
+				// over the same store, as a concurrent md process would.
+				metadataClient := newSmokeSiblingClient(t, client)
 				slim := "debian:stable-slim"
+				// The fixtures share their first layer, so build them in sequence.
 				reduced := ensureSmokeFixture(t, t.Context(), client, "debian-slim", smokeForeignBaseDockerfile)
 				metadataUID, metadataGID := smokeContainerUser(t, client)
 				metadataDockerfile, app := smokeForeignMetadataDockerfile(metadataUID, metadataGID)
 				metadata := ensureSmokeFixture(t, t.Context(), client, "debian-slim-metadata", metadataDockerfile)
-
 				owned := ensureSmokeFixture(t, t.Context(), client, "debian-slim-user", smokeForeignUserDockerfile)
-				prebuildSpecializedImage(t, t.Context(), client, reduced, nil)
+
+				// The subtests below run concurrently. Those that launch the
+				// reduced fixture share its specialized image: the first launch
+				// builds it under the client's build lock and the others reuse it.
 				t.Run("host_owned_build_setup", func(t *testing.T) {
+					t.Parallel()
 					// Exercise Docker's foreign-host identity even on rootless Podman.
 					// The build moves the account from 1000:1000 to 1001:1001 before the
 					// real setup runner installs agents into the existing home, and
@@ -1395,7 +1426,7 @@ func TestSmoke(t *testing.T) {
 						t.Fatalf("building with host owner 1001:1001: %v", err)
 					}
 					// This build-only image has no consumer. Remove it and its unused
-					// parent layers before building the other foreign fixtures.
+					// parent layers as soon as the check ends to bound store size.
 					t.Cleanup(func() { removeSmokeImageIfPresent(t, context.WithoutCancel(t.Context()), client, id) })
 					// The image carries the final ownership, so startup rewrites nothing.
 					// Content shared with md-share keeps its owner; the rest moves, and
@@ -1413,6 +1444,7 @@ func TestSmoke(t *testing.T) {
 				})
 
 				t.Run("identity_collision", func(t *testing.T) {
+					t.Parallel()
 					// Mapping md's account onto an identity that another account holds
 					// would share that account's files: the build must fail naming it,
 					// whether it creates the account or moves the existing one.
@@ -1438,6 +1470,7 @@ func TestSmoke(t *testing.T) {
 				})
 
 				t.Run("reduced_image_reaches_ssh", func(t *testing.T) {
+					t.Parallel()
 					ct := launchSmokeContainer(t, t.Context(), client, reduced, rt+"-debian-slim", false)
 
 					// The specialized build provisions the account, since the base image has none.
@@ -1492,6 +1525,7 @@ func TestSmoke(t *testing.T) {
 				})
 
 				t.Run("repo_workflow", func(t *testing.T) {
+					t.Parallel()
 					// md pushes a repository over SSH into a tree it initializes as
 					// `user`, so this covers a home the specialized build created for an account
 					// the base image never had.
@@ -1541,8 +1575,8 @@ func TestSmoke(t *testing.T) {
 				// sets both still reaches SSH instead of failing its build layer or
 				// running /bin/false as its entrypoint.
 				t.Run("inherited_metadata_reset", func(t *testing.T) {
-					prebuildSpecializedImage(t, t.Context(), client, metadata, nil)
-					ct := launchSmokeContainer(t, t.Context(), client, metadata, rt+"-debian-slim-metadata", false)
+					t.Parallel()
+					ct := launchSmokeContainer(t, t.Context(), metadataClient, metadata, rt+"-debian-slim-metadata", false)
 					out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "id -un; id -u"))
 					if err != nil {
 						t.Fatalf("inspecting container from the metadata fixture: %v", err)
@@ -1560,6 +1594,7 @@ func TestSmoke(t *testing.T) {
 				})
 
 				t.Run("missing_requested_capability", func(t *testing.T) {
+					t.Parallel()
 					// -display on an image without Xvnc must leave a container that exited
 					// nonzero, naming the capability and the option. Launch itself may fail:
 					// Docker drops the port bindings of a container that exited before md
@@ -1584,6 +1619,7 @@ func TestSmoke(t *testing.T) {
 				})
 
 				t.Run("missing_mandatory_capability", func(t *testing.T) {
+					t.Parallel()
 					// Plain debian:stable-slim has no sshd at all, so the specialized image
 					// must not build: failing here names what is missing before any
 					// container exists.
@@ -1605,11 +1641,13 @@ func TestSmoke(t *testing.T) {
 // TestSmokeSubmodules exercises real container SSH transport without installing
 // coding agents: the fixture supplies only md's startup and Git capabilities.
 func TestSmokeSubmodules(t *testing.T) {
+	t.Parallel()
 	for _, rt := range []string{"docker", "podman"} {
 		t.Run(rt, func(t *testing.T) {
 			if _, err := exec.LookPath(rt); err != nil {
 				t.Skipf("%s unavailable", rt)
 			}
+			t.Parallel()
 			ctx := t.Context()
 			c := newSmokeClient(t, rt)
 			dir := t.TempDir()
