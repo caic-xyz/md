@@ -17,7 +17,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/caic-xyz/md/internal/testlog"
+	"github.com/caic-xyz/md/internal/logtest"
 )
 
 func canonicalTempDir(t *testing.T) string {
@@ -181,7 +181,7 @@ func TestObjectStore(t *testing.T) {
 	t.Run("ReadGitlinkTree", func(t *testing.T) {
 		ctx := t.Context()
 		root := canonicalTempDir(t)
-		checkout := &Checkout{Root: root, Logger: testlog.New(t)}
+		checkout := &Checkout{Root: root, Logger: logtest.New(t)}
 		run := func(args ...string) string {
 			out, err := checkout.RunGit(ctx, args...)
 			if err != nil {
@@ -243,7 +243,7 @@ func TestObjectStore(t *testing.T) {
 
 	t.Run("ReadSubmoduleDeclarations", func(t *testing.T) {
 		ctx := t.Context()
-		checkout := &Checkout{Root: canonicalTempDir(t), Logger: testlog.New(t)}
+		checkout := &Checkout{Root: canonicalTempDir(t), Logger: logtest.New(t)}
 		if _, err := checkout.RunGit(ctx, "init", "-q"); err != nil {
 			t.Fatal(err)
 		}
@@ -366,7 +366,7 @@ func TestObjectStore(t *testing.T) {
 			if content, err := os.ReadFile(filepath.Join(wt, "tracked.txt")); err != nil || string(content) != "stored content\n" { //nolint:gosec // Test-owned temp worktree.
 				t.Fatalf("linked worktree = %q, %v", content, err)
 			}
-			checkout := &Checkout{Root: wt, Logger: testlog.New(t)}
+			checkout := &Checkout{Root: wt, Logger: logtest.New(t)}
 			adminDir, err := checkout.RunGit(t.Context(), "rev-parse", "--absolute-git-dir")
 			if err != nil {
 				t.Fatal(err)
@@ -404,7 +404,7 @@ func TestCheckout(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		root := canonicalTempDir(t)
-		g := &Checkout{Root: root, Logger: testlog.New(t)}
+		g := &Checkout{Root: root, Logger: logtest.New(t)}
 		run := func(c *Checkout, args ...string) string {
 			out, err := c.RunGit(ctx, args...)
 			if err != nil {
@@ -423,7 +423,7 @@ func TestCheckout(t *testing.T) {
 		if got := run(g, "rev-parse", "--show-toplevel"); got != filepath.ToSlash(root) {
 			t.Fatalf("ordinary checkout root = %q", got)
 		}
-		parent := &Checkout{Root: canonicalTempDir(t), Logger: testlog.New(t)}
+		parent := &Checkout{Root: canonicalTempDir(t), Logger: logtest.New(t)}
 		run(parent, "init", "-q", "--initial-branch=main")
 		run(parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", root, "sub")
 		modules, err := parent.ListSubmodules(ctx)
@@ -431,7 +431,7 @@ func TestCheckout(t *testing.T) {
 			t.Fatalf("checkout modules = %+v, %v", modules, err)
 		}
 		moduleRoot := filepath.Join(parent.Root, "sub")
-		module := &Checkout{Root: moduleRoot, Logger: testlog.New(t)}
+		module := &Checkout{Root: moduleRoot, Logger: logtest.New(t)}
 		if err := module.CreateBranch(ctx, "scoped", "HEAD", false); err != nil {
 			t.Fatal(err)
 		}
@@ -480,7 +480,7 @@ func TestCheckout(t *testing.T) {
 		run(main, "-c", "protocol.file.allow=always", "submodule", "add", subBare, "lib/sub")
 		run(main, "commit", "-m", "add submodule")
 
-		subs, err := (&Checkout{Root: main, Logger: testlog.New(t)}).ListSubmodules(ctx)
+		subs, err := (&Checkout{Root: main, Logger: logtest.New(t)}).ListSubmodules(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -496,14 +496,14 @@ func TestCheckout(t *testing.T) {
 
 		sub := filepath.Join(main, "lib", "sub")
 		run(sub, "-c", "protocol.file.allow=always", "submodule", "add", subBare, "nested")
-		roots, err := (&Checkout{Root: filepath.Join(sub, "nested"), Logger: testlog.New(t)}).Superprojects(ctx)
+		roots, err := (&Checkout{Root: filepath.Join(sub, "nested"), Logger: logtest.New(t)}).Superprojects(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !slices.Equal(roots, []string{filepath.ToSlash(sub), filepath.ToSlash(main)}) {
 			t.Fatalf("nested superprojects = %v", roots)
 		}
-		roots, err = (&Checkout{Root: main, Logger: testlog.New(t)}).Superprojects(ctx)
+		roots, err = (&Checkout{Root: main, Logger: logtest.New(t)}).Superprojects(ctx)
 		if err != nil || len(roots) != 0 {
 			t.Fatalf("ordinary checkout superprojects = %v, %v", roots, err)
 		}
@@ -511,7 +511,7 @@ func TestCheckout(t *testing.T) {
 		// Repo with no submodules returns nil.
 		empty := filepath.Join(dir, "empty")
 		run("", "init", "--initial-branch=main", empty)
-		subs, err = (&Checkout{Root: empty, Logger: testlog.New(t)}).ListSubmodules(ctx)
+		subs, err = (&Checkout{Root: empty, Logger: logtest.New(t)}).ListSubmodules(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -550,7 +550,7 @@ func TestCheckout(t *testing.T) {
 		// Another direct submodule under a path prefix.
 		mkBare("lib", "subC")
 
-		paths, err := (&Checkout{Root: dir, Logger: testlog.New(t)}).FindModuleDirs(ctx)
+		paths, err := (&Checkout{Root: dir, Logger: logtest.New(t)}).FindModuleDirs(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -565,7 +565,7 @@ func TestCheckout(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(empty, ".git"), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		paths, err = (&Checkout{Root: empty, Logger: testlog.New(t)}).FindModuleDirs(ctx)
+		paths, err = (&Checkout{Root: empty, Logger: logtest.New(t)}).FindModuleDirs(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -601,7 +601,7 @@ func TestCheckout(t *testing.T) {
 			}
 		}
 
-		g := &Checkout{Root: clone, Logger: testlog.New(t)}
+		g := &Checkout{Root: clone, Logger: logtest.New(t)}
 
 		// DefaultBranch should return "main" via the symbolic ref.
 		got, err := g.DefaultBranch(ctx, "origin")
@@ -685,7 +685,7 @@ func TestCheckout(t *testing.T) {
 		}
 
 		// Select a named remote even when origin points elsewhere.
-		g := &Checkout{Root: clone, Logger: testlog.New(t)}
+		g := &Checkout{Root: clone, Logger: logtest.New(t)}
 		if _, err := g.RunGit(ctx, "remote", "rename", "origin", "destination"); err != nil {
 			t.Fatal(err)
 		}
@@ -702,7 +702,7 @@ func TestCheckout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := (&Checkout{Root: bare, Logger: testlog.New(t)}).RevParse(ctx, "refs/heads/caic-0")
+		got, err := (&Checkout{Root: bare, Logger: logtest.New(t)}).RevParse(ctx, "refs/heads/caic-0")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -772,7 +772,7 @@ func TestCheckout(t *testing.T) {
 			run(t, clone, "commit", "-m", "add b")
 
 			// Squash onto main.
-			if err := (&Checkout{Root: clone, Logger: testlog.New(t)}).SquashOnto(ctx, "feature", "main", "squash: add a + b"); err != nil {
+			if err := (&Checkout{Root: clone, Logger: logtest.New(t)}).SquashOnto(ctx, "feature", "main", "squash: add a + b"); err != nil {
 				t.Fatal(err)
 			}
 
@@ -821,7 +821,7 @@ func TestCheckout(t *testing.T) {
 			// SquashOnto will fetch (getting latest main), create a squash commit
 			// parented on the fetched main, and push. This should succeed because
 			// origin/main was refreshed by the Fetch inside SquashOnto.
-			if err := (&Checkout{Root: clone, Logger: testlog.New(t)}).SquashOnto(ctx, "feature2", "main", "squash f"); err != nil {
+			if err := (&Checkout{Root: clone, Logger: logtest.New(t)}).SquashOnto(ctx, "feature2", "main", "squash f"); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -872,7 +872,7 @@ func TestCheckout(t *testing.T) {
 		// The initial commit is on origin/main — reachable.
 		initCommit := run(t, clone, "rev-parse", "origin/main")
 
-		g := &Checkout{Root: clone, Logger: testlog.New(t)}
+		g := &Checkout{Root: clone, Logger: logtest.New(t)}
 
 		t.Run("Reachable", func(t *testing.T) { //nolint:paralleltest // subtests share git repo
 			ok, err := g.IsReachable(ctx, initCommit)
@@ -931,7 +931,7 @@ func TestCheckout(t *testing.T) {
 		run(t, dir, "commit", "--allow-empty", "-m", "init")
 		startCommit := run(t, dir, "rev-parse", "HEAD")
 
-		g := &Checkout{Root: dir, Logger: testlog.New(t)}
+		g := &Checkout{Root: dir, Logger: logtest.New(t)}
 
 		t.Run("DoesNotChangeWorkingTree", func(t *testing.T) { //nolint:paralleltest // subtests share git repo
 			if err := g.CreateBranch(ctx, "caic-1", "main", false); err != nil {
@@ -963,7 +963,7 @@ func TestCheckout(t *testing.T) {
 			run(t, dir, "push", "origin", "main")
 			run(t, dir, "fetch", "origin")
 
-			g := &Checkout{Root: dir, Logger: testlog.New(t)}
+			g := &Checkout{Root: dir, Logger: logtest.New(t)}
 			if err := g.CreateBranch(ctx, "caic-1", "origin/main", false); err != nil {
 				t.Fatal(err)
 			}
@@ -992,7 +992,7 @@ func TestCheckout(t *testing.T) {
 			run(t, dir, "push", "origin", "main")
 			run(t, dir, "fetch", "origin")
 
-			g := &Checkout{Root: dir, Logger: testlog.New(t)}
+			g := &Checkout{Root: dir, Logger: logtest.New(t)}
 			if err := g.CreateBranch(ctx, "caic-1", "origin/main", true); err != nil {
 				t.Fatal(err)
 			}

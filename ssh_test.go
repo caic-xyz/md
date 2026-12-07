@@ -9,12 +9,13 @@ package md
 import (
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/caic-xyz/md/internal/logtest"
 )
 
 func TestWriteSSHConfig(t *testing.T) {
@@ -191,7 +192,7 @@ func TestCleanupControlSocketRemovesStaleSocket(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	client := &Client{Logger: slog.New(slog.DiscardHandler)}
+	client := &Client{Logger: logtest.New(t)}
 	if err := cleanupControlSocket(t.Context(), client, containerName); err != nil {
 		t.Fatal(err)
 	}

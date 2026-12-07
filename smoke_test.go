@@ -25,7 +25,7 @@ import (
 	"time"
 
 	"github.com/caic-xyz/md/containers"
-	"github.com/caic-xyz/md/internal/testlog"
+	"github.com/caic-xyz/md/internal/logtest"
 )
 
 func newSmokeClient(t *testing.T, rt string) *Client {
@@ -46,7 +46,7 @@ func newSmokeClient(t *testing.T, rt string) *Client {
 		t.Fatalf("write storage.conf: %v", err)
 	}
 
-	logger := testlog.New(t)
+	logger := logtest.New(t)
 	clientEnv := []string{
 		"HOME=" + tmpHome,
 		"GIT_SSH_COMMAND=ssh -F " + filepath.Join(tmpHome, ".ssh", "config"),
@@ -122,7 +122,7 @@ func TestCheckSmokePodmanStore(t *testing.T) {
 	store := filepath.ToSlash(filepath.Join(home, ".local", "share", "containers", "storage"))
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
-		c, err := newClient(t.Context(), home, testlog.New(t), testRuntime(t, exe, testlog.New(t), []string{
+		c, err := newClient(t.Context(), home, logtest.New(t), testRuntime(t, exe, logtest.New(t), []string{
 			fakeRuntimeEnv + "=1",
 			fakeRuntimeInfoEnv + "=false\n" + store,
 			fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
@@ -147,7 +147,7 @@ func TestCheckSmokePodmanStore(t *testing.T) {
 				if graphRoot == "" {
 					graphRoot = filepath.ToSlash(filepath.Join(home, ".local", "share", "containers", "storage"))
 				}
-				c, err := newClient(t.Context(), home, testlog.New(t), testRuntime(t, exe, testlog.New(t), []string{
+				c, err := newClient(t.Context(), home, logtest.New(t), testRuntime(t, exe, logtest.New(t), []string{
 					fakeRuntimeEnv + "=1",
 					fakeRuntimeInfoEnv + "=" + tc.remote + "\n" + graphRoot,
 					fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),

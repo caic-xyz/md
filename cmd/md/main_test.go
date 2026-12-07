@@ -34,7 +34,7 @@ import (
 	"github.com/caic-xyz/md"
 	"github.com/caic-xyz/md/containers"
 	"github.com/caic-xyz/md/git"
-	"github.com/caic-xyz/md/internal/testlog"
+	"github.com/caic-xyz/md/internal/logtest"
 )
 
 const (
@@ -300,7 +300,7 @@ func TestContainerFlags(t *testing.T) {
 
 func TestNewRunContainer(t *testing.T) {
 	t.Parallel()
-	logger := testlog.New(t)
+	logger := logtest.New(t)
 	client := &md.Client{Logger: logger}
 	source := &md.Container{
 		Client: client,
@@ -481,7 +481,7 @@ func TestEnsureStartBranches(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			dir := t.TempDir()
-			g := &git.Checkout{Root: dir, Logger: testlog.New(t)}
+			g := &git.Checkout{Root: dir, Logger: logtest.New(t)}
 			readGit := func(args ...string) string {
 				out, err := g.RunGit(ctx, args...)
 				if err != nil {
@@ -538,7 +538,7 @@ func TestEnsureStartBranches(t *testing.T) {
 				r.DefaultRemote = "upstream"
 				r.DefaultBranch = "main"
 			}
-			err := ensureStartBranches(ctx, testlog.New(t), []md.Repo{r})
+			err := ensureStartBranches(ctx, logtest.New(t), []md.Repo{r})
 			if strings.HasPrefix(name, "missing_upstream") {
 				if err == nil {
 					t.Fatal("expected missing upstream error")
@@ -714,7 +714,7 @@ func TestUpdateUnmappedBranches(t *testing.T) {
 	runMainTestGit(t, root, "init", "-q", "--initial-branch=main")
 	runMainTestGit(t, root, "config", "user.name", "Test")
 	runMainTestGit(t, root, "config", "user.email", "test@test")
-	g := &git.Checkout{Root: root, Logger: testlog.New(t)}
+	g := &git.Checkout{Root: root, Logger: logtest.New(t)}
 	commit := func(msg string) string {
 		runMainTestGit(t, root, "commit", "-q", "--allow-empty", "-m", msg)
 		out, err := g.RunGit(t.Context(), "rev-parse", "HEAD")
@@ -859,7 +859,7 @@ func setupCmdDiffContainer(t *testing.T, repoCount int) (ct *md.Container, logPa
 		t.Fatal(err)
 	}
 
-	logger := testlog.New(t)
+	logger := logtest.New(t)
 	dockerName := "docker"
 	if runtime.GOOS == "windows" {
 		dockerName += ".exe"
@@ -1334,7 +1334,7 @@ func TestNewProvider(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	p, err := newProvider(t.Context(), testlog.New(t), "openaicompatible", "test-model", server.URL, apiKey)
+	p, err := newProvider(t.Context(), logtest.New(t), "openaicompatible", "test-model", server.URL, apiKey)
 	if err != nil {
 		t.Fatal(err)
 	}

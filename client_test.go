@@ -29,7 +29,7 @@ import (
 	"time"
 
 	"github.com/caic-xyz/md/containers"
-	"github.com/caic-xyz/md/internal/testlog"
+	"github.com/caic-xyz/md/internal/logtest"
 )
 
 const (
@@ -108,7 +108,7 @@ func testRunningRuntime(t testing.TB, logger *slog.Logger) containers.Runtime {
 }
 
 func testClient(t testing.TB) *Client {
-	logger := testlog.New(t)
+	logger := logtest.New(t)
 	return &Client{Logger: logger, Runtime: testRuntime(t, "docker", logger, nil)}
 }
 
@@ -247,7 +247,7 @@ func TestNew(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Setenv("DOCKER_BUILDKIT", tc.buildkit)
-				c, err := New(t.Context(), testlog.New(t), nil, io.Discard)
+				c, err := New(t.Context(), logtest.New(t), nil, io.Discard)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -268,7 +268,7 @@ func TestNew(t *testing.T) {
 			t.Setenv("DOCKER_BUILDKIT", "")
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if _, err := New(ctx, testlog.New(t), nil, io.Discard); !errors.Is(err, context.Canceled) {
+			if _, err := New(ctx, logtest.New(t), nil, io.Discard); !errors.Is(err, context.Canceled) {
 				t.Fatalf("New error = %v, want context.Canceled", err)
 			}
 		})
@@ -377,7 +377,7 @@ func TestClient(t *testing.T) {
 	t.Run("Logger", func(t *testing.T) {
 		t.Parallel()
 		var buf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(io.MultiWriter(&buf, t.Output()), testlog.Options()))
+		logger := slog.New(slog.NewTextHandler(io.MultiWriter(&buf, t.Output()), logtest.Options()))
 		c := &Client{Logger: logger, Runtime: testRuntime(t, "docker", logger, nil)}
 		c.Logger.Log(t.Context(), slog.LevelDebug, "client")
 		ct, err := c.Container()
@@ -445,7 +445,7 @@ func TestClient(t *testing.T) {
 	t.Run("AgentMounts", func(t *testing.T) {
 		t.Parallel()
 		home := t.TempDir()
-		logger := testlog.New(t)
+		logger := logtest.New(t)
 		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
 		if err != nil {
 			t.Fatalf("newClient: %v", err)
@@ -515,7 +515,7 @@ func TestClient(t *testing.T) {
 	t.Run("AgentMountsSymlinkTargets", func(t *testing.T) {
 		t.Parallel()
 		home := t.TempDir()
-		logger := testlog.New(t)
+		logger := logtest.New(t)
 		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
 		if err != nil {
 			t.Fatalf("newClient: %v", err)
@@ -573,7 +573,7 @@ func TestClient(t *testing.T) {
 	t.Run("AgentMountsSymlinkInsideMount", func(t *testing.T) {
 		t.Parallel()
 		home := t.TempDir()
-		logger := testlog.New(t)
+		logger := logtest.New(t)
 		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
 		if err != nil {
 			t.Fatalf("newClient: %v", err)
@@ -629,7 +629,7 @@ func TestClient(t *testing.T) {
 		t.Parallel()
 		t.Run("explicit", func(t *testing.T) {
 			t.Parallel()
-			logger := testlog.New(t)
+			logger := logtest.New(t)
 			c := &Client{Logger: logger, Runtime: testRuntime(t, "podman", logger, nil)}
 			if c.Runtime.Name() != "podman" {
 				t.Errorf("Runtime.Name() = %q, want %q", c.Runtime.Name(), "podman")
@@ -1344,7 +1344,7 @@ func newImageDecisionTestClient(t *testing.T, imageName, baseImage string) (*Cli
 		XDGStateHome:  filepath.Join(home, ".local", "state"),
 		HostKeyPath:   filepath.Join(home, ".config", "md", "ssh_host_ed25519_key"),
 		UserKeyPath:   filepath.Join(home, ".ssh", "md"),
-		Logger:        testlog.New(t),
+		Logger:        logtest.New(t),
 		Runtime:       rt,
 	}
 	c.keysDir = filepath.Join(c.XDGConfigHome, "md")
@@ -1590,7 +1590,7 @@ func newTestClient(t *testing.T, home, runtimePath string) *Client {
 		XDGStateHome:  filepath.Join(home, ".local", "state"),
 		HostKeyPath:   filepath.Join(home, ".config", "md", "ssh_host_ed25519_key"),
 		UserKeyPath:   filepath.Join(home, ".ssh", "md"),
-		Logger:        testlog.New(t),
+		Logger:        logtest.New(t),
 	}
 	c.Runtime = testRuntime(t, runtimePath, c.Logger, nil)
 	c.keysDir = filepath.Join(c.XDGConfigHome, "md")
@@ -1900,7 +1900,7 @@ func TestBaseImageIsLocal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logger := testlog.New(t)
+	logger := logtest.New(t)
 	env := []string{
 		fakeRuntimeEnv + "=1",
 		fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),

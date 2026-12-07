@@ -2,8 +2,8 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
-// Package testlog gives each test a logger that writes to its own output.
-package testlog
+// Package logtest gives each test a logger that writes to its own output.
+package logtest
 
 import (
 	"log/slog"
@@ -16,17 +16,20 @@ var start = time.Now()
 // New returns a debug-level logger over t.Output(), so its lines show beside
 // the test that wrote them and a goroutine that logs after the test ends fails
 // it.
+//
+// Each record carries ms, the milliseconds since the test binary started,
+// instead of a wall-clock time.
 func New(t testing.TB) *slog.Logger {
 	return slog.New(slog.NewTextHandler(t.Output(), Options()))
 }
 
-// Options returns debug-level handler options that replace timestamps with
-// milliseconds since package init.
+// Options returns debug-level handler options that replace top-level
+// timestamps with ms, the milliseconds since the test binary started.
 func Options() *slog.HandlerOptions {
 	return &slog.HandlerOptions{
 		Level: slog.LevelDebug,
-		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			if a.Key == slog.TimeKey {
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && a.Key == slog.TimeKey {
 				return slog.Int64("ms", time.Since(start).Milliseconds())
 			}
 			return a
