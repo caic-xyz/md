@@ -305,8 +305,8 @@ func launchSmokeContainer(t *testing.T, ctx context.Context, c *Client, baseImag
 	return ct
 }
 
-// smokeForeignBaseDockerfile builds the reference Debian-family base image used
-// by the foreign_base subtests. It carries only what the md startup contract
+// smokeForeignBaseDockerfile builds the reference Debian-family base image that
+// the foreign_base fixtures extend. It carries only what the md startup contract
 // needs beyond sshd itself: git for post-SSH provisioning, curl with CA
 // certificates for coding agent installation, libatomic for Node.js, and su for
 // user setup. It deliberately has none of the md-specific packages (no Xvnc, no tailscaled,
@@ -354,13 +354,16 @@ find . -xdev ! -type l ! -uid 1001 \( \( ! -gid 65520 ! -gid 1001 \) -o \( -perm
 su user -c 'git -C repo status --porcelain && touch .local/bin/shared && find go/pkg/mod -type d -exec chmod u+w {} + && rm -r go/pkg/mod'
 `
 
-// smokeForeignMetadataDockerfile adds an inherited ENTRYPOINT and a non-root
-// USER, which md resets: the base image's USER would otherwise run the build's
-// own layers and its ENTRYPOINT would run instead of the md entrypoint. Its
-// `app` account deliberately differs from the account md maps to the host, so
-// this fixture isolates metadata handling from the separate collision
-// rejection, which uses the returned identity of `app`.
-func smokeForeignMetadataDockerfile(uid, gid int) (string, userIdentity) {
+// smokeForeignReducedDockerfile adds a non-root USER, an inherited ENTRYPOINT
+// and an `app` account to smokeForeignBaseDockerfile. md resets the metadata:
+// the base image's USER would otherwise run the build's own layers and its
+// ENTRYPOINT would run instead of the md entrypoint. One fixture carries both
+// the reduced package set and the hostile metadata, so the foreign_base group
+// installs coding agents into it once. The `app` account deliberately differs
+// from the account md maps to the host, so this fixture isolates metadata
+// handling from the separate collision rejection, which uses the returned
+// identity of `app`.
+func smokeForeignReducedDockerfile(uid, gid int) (string, userIdentity) {
 	app := userIdentity{uid: 1001, gid: 1001}
 	if app.uid == uid {
 		app.uid++
@@ -1396,15 +1399,19 @@ func TestSmoke(t *testing.T) {
 					client.invalidateImageBuildCache()
 				}
 				slim := "debian:stable-slim"
-				reduced := ensureSmokeFixture(t, t.Context(), client, "debian-slim", smokeForeignBaseDockerfile)
-				metadataUID, metadataGID := smokeContainerUser(t, client)
-				metadataDockerfile, app := smokeForeignMetadataDockerfile(metadataUID, metadataGID)
-				metadata := ensureSmokeFixture(t, t.Context(), client, "debian-slim-metadata", metadataDockerfile)
+				reducedUID, reducedGID := smokeContainerUser(t, client)
+				reducedDockerfile, app := smokeForeignReducedDockerfile(reducedUID, reducedGID)
+				reduced := ensureSmokeFixture(t, t.Context(), client, "debian-slim", reducedDockerfile)
 
 				owned := ensureSmokeFixture(t, t.Context(), client, "debian-slim-user", smokeForeignUserDockerfile)
 				prebuildSpecializedImage(t, t.Context(), client, reduced, nil)
 				t.Run("host_owned_build_setup", func(t *testing.T) {
-					// Exercise Docker's foreign-host identity even on rootless Podman.
+					if rt == "podman" {
+						// identity.sh moves the account the same way under either builder,
+						// and rootless Podman never moves it: Docker's run covers the move
+						// without a second coding-agent install.
+						t.Skip("Docker covers the moved-account build")
+					}
 					// The build moves the account from 1000:1000 to 1001:1001 before the
 					// real setup runner installs agents into the existing home, and
 					// host-owned dirs follow the install.
@@ -1440,7 +1447,7 @@ func TestSmoke(t *testing.T) {
 						user       userIdentity
 						owner      string
 					}{
-						{"created", metadata, app, "app"},
+						{"created", reduced, app, "app"},
 						{"moved", owned, userIdentity{uid: 65534, gid: 1001}, "nobody"},
 					} {
 						t.Run(tc.name, func(t *testing.T) {
@@ -1459,7 +1466,9 @@ func TestSmoke(t *testing.T) {
 				t.Run("reduced_image_reaches_ssh", func(t *testing.T) {
 					ct := launchSmokeContainer(t, t.Context(), client, reduced, rt+"-debian-slim", false)
 
-					// The specialized build provisions the account, since the base image has none.
+					// The specialized build provisions the account, since the base image has
+					// none, and resets the base image's USER and ENTRYPOINT: otherwise the
+					// build runs as `app` and the container runs /bin/false instead of sshd.
 					logs, err := client.Runtime.Run(t.Context(), "", "logs", ct.Name)
 					if err != nil {
 						t.Fatalf("logs: %v", err)
@@ -1553,28 +1562,6 @@ func TestSmoke(t *testing.T) {
 					runSmokeContainerGit(t, ct, cp, "clone", "--quiet", ".", clone)
 					if got := runSmokeContainerGit(t, ct, clone, "rev-parse", "HEAD"); got != head {
 						t.Errorf("clone HEAD = %q, want %q", got, head)
-					}
-				})
-
-				// md resets the ENTRYPOINT and USER it inherits, so a base image that
-				// sets both still reaches SSH instead of failing its build layer or
-				// running /bin/false as its entrypoint.
-				t.Run("inherited_metadata_reset", func(t *testing.T) {
-					prebuildSpecializedImage(t, t.Context(), client, metadata, nil)
-					ct := launchSmokeContainer(t, t.Context(), client, metadata, rt+"-debian-slim-metadata", false)
-					out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil, "id -un; id -u"))
-					if err != nil {
-						t.Fatalf("inspecting container from the metadata fixture: %v", err)
-					}
-					wantUID, _ := smokeContainerUser(t, client)
-					want := fmt.Sprintf("user\n%d", wantUID)
-					if got := strings.TrimSpace(out); got != want {
-						logs, logsErr := client.Runtime.Run(t.Context(), "", "logs", ct.Name)
-						if logsErr != nil {
-							t.Errorf("account = %q, want %q; reading startup log: %v", got, want, logsErr)
-						} else {
-							t.Errorf("account = %q, want %q; startup log:\n%s", got, want, logs)
-						}
 					}
 				})
 

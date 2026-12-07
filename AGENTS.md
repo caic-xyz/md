@@ -57,10 +57,10 @@ The test requires a container runtime (docker or podman) in PATH. Nested podman 
 
 The `foreign_base` subtest covers the md startup capability contract on an image md does not control, using
 `debian:stable-slim` fixtures: a reduced fixture (`sshd` + `git` + `curl` + CA certificates + `su`, no `user` account,
-no Xvnc/tailscaled/DBus) must
-reach SSH with the account provisioned by the specialized build, md must be able to push a repository into
-it and clone, commit and diff it as `user`, and a fixture that adds an inherited `ENTRYPOINT` with a non-root `USER`
-must still start. A base image missing a mandatory capability (plain `debian:stable-slim` has no sshd) must fail its
+no Xvnc/tailscaled/DBus, an inherited `ENTRYPOINT` and a non-root `USER`) must reach SSH with the account provisioned
+by the specialized build, and md must be able to push a repository into it and clone, commit and diff it as `user`.
+A fixture with an existing `user` account checks that the build moves it to another UID/GID; it runs on Docker only,
+because rootless Podman never moves the account. A base image missing a mandatory capability (plain `debian:stable-slim` has no sshd) must fail its
 specialized image build naming what is missing, and requesting a capability the image does not satisfy (`-display`
 without Xvnc) must exit the container nonzero naming the capability and the md option. The fixtures are built from
 Dockerfiles inside `smoke_test.go`, each tagged with a hash of its content so editing one rebuilds it instead of
