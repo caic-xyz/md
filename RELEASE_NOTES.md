@@ -16,10 +16,10 @@
 - Changing the cache set, SSH keys, or mount targets no longer reinstalls coding agents: the specialized image build
   reuses the agent layer from the builder cache. Agents are refreshed when the base image or md's container scripts
   change, and when a library caller forces a warmup (`WarmupOpts.Force`).
-- Library: `Client.ControlPath` enables private SSH `ControlMaster` multiplexing on internal SSH and Git-over-SSH
-  commands via `-o` without writing `ControlMaster` directives into `~/.ssh/config.d/<container>.conf`, keeping
-  interactive user SSH sessions isolated. When set, internal Git-over-SSH commands set `GIT_SSH_COMMAND` (appending
-  to any existing `GIT_SSH_COMMAND` or defaulting to `ssh`, which takes precedence over `GIT_SSH` and
+- Library: `Client.SSHOptions` appends caller-chosen SSH flags (such as private `ControlMaster` directives) to internal
+  SSH and Git-over-SSH commands without writing `ControlMaster` directives into `~/.ssh/config.d/<container>.conf`,
+  keeping interactive user SSH sessions isolated. When set, internal Git-over-SSH commands set `GIT_SSH_COMMAND`
+  (appending to any existing `GIT_SSH_COMMAND` or defaulting to `ssh`, which takes precedence over `GIT_SSH` and
   `core.sshCommand`). The `-control-master` socket now lives in a `0700` per-user directory (`<tmpdir>/md-<uid>` or
   `/tmp/md-<uid>`) and stays within macOS's 104-byte Unix domain socket path limit under long `TMPDIR` values or
   container names.

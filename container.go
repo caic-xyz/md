@@ -1575,7 +1575,7 @@ func (c *Container) SSHCommand(opts []string, cmd string) []string {
 		args = append(args, "-F", c.sshConfigPath)
 	}
 	args = append(args, opts...)
-	args = append(args, c.sshControlArgs()...)
+	args = append(args, c.SSHOptions...)
 	args = append(args, c.Name)
 	if cmd != "" {
 		args = append(args, cmd)

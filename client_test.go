@@ -393,7 +393,7 @@ func TestClient(t *testing.T) {
 			}
 		}
 	})
-	t.Run("ControlPath", func(t *testing.T) {
+	t.Run("SSHOptions", func(t *testing.T) {
 		t.Parallel()
 		findEnv := func(env []string, key string) (string, bool) {
 			prefix := key + "="
@@ -414,20 +414,14 @@ func TestClient(t *testing.T) {
 			}
 		})
 
-		t.Run("private_socket", func(t *testing.T) {
+		t.Run("appends_options", func(t *testing.T) {
 			t.Parallel()
 			c := &Client{
-				ControlPath: "/tmp/caic-42-%C",
-				env:         []string{"GIT_SSH_COMMAND="},
+				SSHOptions: []string{"-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/caic-42-%C", "-o", "ControlPersist=5s"},
+				env:        []string{"GIT_SSH_COMMAND="},
 			}
 			env := c.commandEnv()
 			got, _ := findEnv(env, "GIT_SSH_COMMAND")
-			if runtime.GOOS == "windows" {
-				if got != "" {
-					t.Fatalf("GIT_SSH_COMMAND on Windows = %q, want empty", got)
-				}
-				return
-			}
 			want := "ssh -o ControlMaster=auto -o ControlPath=/tmp/caic-42-%C -o ControlPersist=5s"
 			if got != want {
 				t.Fatalf("GIT_SSH_COMMAND = %q, want %q", got, want)
@@ -437,17 +431,11 @@ func TestClient(t *testing.T) {
 		t.Run("preserves_existing_git_ssh_command", func(t *testing.T) {
 			t.Parallel()
 			c := &Client{
-				ControlPath: "/tmp/my dir/caic-42-%C",
-				env:         []string{"GIT_SSH_COMMAND=ssh -F /custom/ssh.conf"},
+				SSHOptions: []string{"-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/my dir/caic-42-%C", "-o", "ControlPersist=5s"},
+				env:        []string{"GIT_SSH_COMMAND=ssh -F /custom/ssh.conf"},
 			}
 			env := c.commandEnv()
 			got, _ := findEnv(env, "GIT_SSH_COMMAND")
-			if runtime.GOOS == "windows" {
-				if got != "ssh -F /custom/ssh.conf" {
-					t.Fatalf("GIT_SSH_COMMAND on Windows = %q, want %q", got, "ssh -F /custom/ssh.conf")
-				}
-				return
-			}
 			want := "ssh -F /custom/ssh.conf -o ControlMaster=auto -o 'ControlPath=/tmp/my dir/caic-42-%C' -o ControlPersist=5s"
 			if got != want {
 				t.Fatalf("GIT_SSH_COMMAND = %q, want %q", got, want)
