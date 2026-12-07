@@ -472,35 +472,45 @@ func (c *Client) Warmup(ctx context.Context, stdout, stderr io.Writer, opts *War
 }
 
 // PruneImages removes md-built images (specialized builds and fork snapshots)
-// that are not used by any container. Returns the list of removed image names.
+// and untagged copies of md's published images that are not used by any
+// container. Returns the list of removed image names, or IDs for untagged
+// images.
 func (c *Client) PruneImages(ctx context.Context, stdout, stderr io.Writer) ([]string, error) {
 	c.buildMu.Lock()
 	defer c.buildMu.Unlock()
 	defer c.invalidateImageBuildCache()
-	// Select images by the md.image_type label rather than by name prefix so
-	// untagged (dangling) images are still discovered: specialized builds whose
-	// tag a rebuild moved, and fork snapshots left behind after their container
-	// is removed. Docker 29 omits untagged images from a plain listing, so list
-	// tagged and dangling images separately. --all would also list the labeled
+	// Select images by label rather than by name so untagged (dangling) images
+	// are still discovered: specialized builds whose tag a rebuild moved, fork
+	// snapshots left behind after their container is removed, and earlier
+	// md-root and md-user copies whose tag a pull moved. Podman drops the
+	// repository name of such a copy, so only its source label identifies it.
+	// Docker 29 omits untagged images from a plain listing, so list tagged and
+	// dangling images separately. --all would also list the labeled
 	// intermediate layers of Podman and legacy Docker builds, which rmi refuses
 	// because they have children.
 	type candidate struct{ id, name string }
 	var candidates []candidate
-	for _, filter := range []string{"dangling=false", "dangling=true"} {
-		out, err := c.Runtime.Run(ctx, "", "images", "--format", "{{.ID}}\t{{.Repository}}", "--filter", "label=md.image_type", "--filter", filter)
+	out, err := c.Runtime.Run(ctx, "", "images", "--format", "{{.ID}}\t{{.Repository}}", "--filter", "label=md.image_type", "--filter", "dangling=false")
+	if err != nil {
+		return nil, fmt.Errorf("listing images: %w", err)
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		id, name, _ := strings.Cut(line, "\t")
+		if id, name = strings.TrimSpace(id), strings.TrimSpace(name); id != "" && name != "" {
+			candidates = append(candidates, candidate{id: id, name: name})
+		}
+	}
+	// Remove untagged images by ID: Docker reports the repository of an image
+	// pulled by digest, and rmi would resolve that name to its :latest tag.
+	for _, label := range []string{"md.image_type", "org.opencontainers.image.source=" + mdSourceURL} {
+		out, err := c.Runtime.Run(ctx, "", "images", "--format", "{{.ID}}", "--filter", "label="+label, "--filter", "dangling=true")
 		if err != nil {
 			return nil, fmt.Errorf("listing images: %w", err)
 		}
-		for line := range strings.SplitSeq(out, "\n") {
-			id, name, ok := strings.Cut(line, "\t")
-			id, name = strings.TrimSpace(id), strings.TrimSpace(name)
-			if !ok || id == "" {
-				continue
+		for id := range strings.SplitSeq(out, "\n") {
+			if id = strings.TrimSpace(id); id != "" && !slices.ContainsFunc(candidates, func(c candidate) bool { return c.id == id }) {
+				candidates = append(candidates, candidate{id: id})
 			}
-			if name == "<none>" {
-				name = ""
-			}
-			candidates = append(candidates, candidate{id: id, name: name})
 		}
 	}
 	if len(candidates) == 0 {

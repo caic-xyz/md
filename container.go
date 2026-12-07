@@ -81,6 +81,11 @@ const (
 	imageTypeForkSnapshot = "fork-snapshot"
 )
 
+// mdSourceURL is the org.opencontainers.image.source label of the md-root and
+// md-user images published from rsc/root/Dockerfile and rsc/user/Dockerfile.
+// Images built from them inherit it.
+const mdSourceURL = "https://github.com/caic-xyz/md"
+
 const (
 
 	// containerHomeDir is the container user's home directory.

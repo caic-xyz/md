@@ -646,22 +646,26 @@ func TestClient(t *testing.T) {
 		t.Run("untagged", func(t *testing.T) {
 			t.Parallel()
 			// Docker 29 omits untagged images from a listing without --all;
-			// dangling=true still lists them.
+			// dangling=true still lists them. sha256:old is a specialized
+			// build on md-user, so it carries both labels; sha256:base is an
+			// earlier md-user pull.
 			rt := &danglingImageRuntime{
-				tagged:   "sha256:tagged\tmd-specialized-current",
-				dangling: "sha256:old\t<none>\nsha256:snapshot\t<none>\nsha256:inuse\t<none>",
-				inUse:    "sha256:inuse",
+				tagged: "sha256:tagged\tmd-specialized-current",
+				dangling: map[string]string{
+					"label=md.image_type": "sha256:old\nsha256:snapshot\nsha256:inuse",
+					"label=org.opencontainers.image.source=" + mdSourceURL: "sha256:base\nsha256:old",
+				},
+				inUse: "sha256:inuse",
 			}
 			c := &Client{Runtime: rt}
 			removed, err := c.PruneImages(t.Context(), io.Discard, io.Discard)
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := []string{"md-specialized-current", "sha256:old", "sha256:snapshot"}
-			if !slices.Equal(removed, want) {
+			if want := []string{"md-specialized-current", "sha256:base", "sha256:old", "sha256:snapshot"}; !slices.Equal(removed, want) {
 				t.Errorf("removed = %v, want %v", removed, want)
 			}
-			if !slices.Equal(rt.removed, want) {
+			if want := []string{"md-specialized-current", "sha256:old", "sha256:snapshot", "sha256:base"}; !slices.Equal(rt.removed, want) {
 				t.Errorf("rmi = %v, want %v", rt.removed, want)
 			}
 		})
@@ -1245,12 +1249,13 @@ func (r *retagRuntime) Run(ctx context.Context, dir string, args ...string) (str
 }
 
 // danglingImageRuntime lists md images the way Docker 29 does: untagged images
-// appear only under the dangling=true filter.
+// appear only under the dangling=true filter. dangling maps a label filter to
+// the IDs of the untagged images it selects.
 type danglingImageRuntime struct {
 	containers.Runtime
 
 	tagged   string
-	dangling string
+	dangling map[string]string
 	inUse    string
 	removed  []string
 }
@@ -1258,10 +1263,14 @@ type danglingImageRuntime struct {
 func (r *danglingImageRuntime) Run(_ context.Context, _ string, args ...string) (string, error) {
 	switch args[0] {
 	case "images":
-		if slices.Contains(args, "dangling=true") {
-			return r.dangling, nil
+		if !slices.Contains(args, "dangling=true") {
+			return r.tagged, nil
 		}
-		return r.tagged, nil
+		for i, a := range args {
+			if a == "--filter" && strings.HasPrefix(args[i+1], "label=") {
+				return r.dangling[args[i+1]], nil
+			}
+		}
 	case "ps":
 		return r.inUse, nil
 	case "rmi":

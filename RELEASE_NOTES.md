@@ -4,7 +4,9 @@
   check timed out and md silently fell back to Podman, so `md prune` and caic skipped Docker.
 - `md prune` and `Client.PruneImages` remove untagged md images again on Docker 29, which stopped listing untagged
   images by default. Each rebuild of a specialized image left the previous build behind, so disk use grew by the
-  image size per rebuild. Run `md prune` once after upgrading to reclaim them.
+  image size per rebuild. Run `md prune` once after upgrading to reclaim them. It also removes earlier copies of
+  `md-user` and `md-root` that a newer pull left untagged, and any other untagged image built from them that no
+  container uses.
 - `md stop`, the stop before `md fork`, and runtime shutdown return immediately instead of waiting 10 seconds for the
   runtime to kill the container. Containers created by an earlier md keep the old entrypoint and still wait; recreate
   them to get the fix.
