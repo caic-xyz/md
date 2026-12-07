@@ -649,6 +649,17 @@ func TestSmoke(t *testing.T) {
 			t.Parallel()
 
 			client := newSmokeClient(t, rt)
+			// Nothing removes images during the run, so the end state bounds its
+			// peak disk use. CI keeps both runtimes' stores on the TMPDIR
+			// filesystem; / shows whether that is a separate device. This cleanup
+			// runs before the store's own.
+			t.Cleanup(func() {
+				out, err := exec.CommandContext(context.WithoutCancel(t.Context()), "df", "-h", os.TempDir(), "/").CombinedOutput() //nolint:gosec // TMPDIR is the test's own setting.
+				if err != nil {
+					t.Logf("df: %v", err)
+				}
+				t.Logf("disk use at the end of the run:\n%s", out)
+			})
 
 			info, err := client.Runtime.Info(t.Context())
 			if err != nil {
@@ -662,6 +673,222 @@ func TestSmoke(t *testing.T) {
 			// Rootful Docker and rootful Podman do not have this limitation.
 			// Error: "newuidmap: write to uid_map failed: Operation not permitted"
 			nestedOK := !rootlessRuntime
+
+			// Foreign base images: md must run on an image it does not control.
+			// debian:stable-slim is the reference Debian-family base for both halves
+			// of the md startup capability contract: an image that satisfies it reaches
+			// SSH however hostile the metadata it inherited, and an image that cannot
+			// carry md fails its own build, naming the missing capability.
+			// It runs before md-user is pulled: its images are small next to
+			// md-user and its keep-id copies, so the store holds both without
+			// deleting either.
+			t.Run("foreign_base", func(t *testing.T) {
+				slim := "debian:stable-slim"
+				reducedUID, reducedGID := smokeContainerUser(t, client)
+				reducedDockerfile, app := smokeForeignReducedDockerfile(reducedUID, reducedGID)
+				reduced := ensureSmokeFixture(t, t.Context(), client, "debian-slim", reducedDockerfile)
+
+				owned := ensureSmokeFixture(t, t.Context(), client, "debian-slim-user", smokeForeignUserDockerfile)
+				prebuildSpecializedImage(t, t.Context(), client, reduced, nil)
+				t.Run("host_owned_build_setup", func(t *testing.T) {
+					if rt == "podman" {
+						// identity.sh moves the account the same way under either builder,
+						// and rootless Podman never moves it: Docker's run covers the move
+						// without a second coding-agent install.
+						t.Skip("Docker covers the moved-account build")
+					}
+					// The build moves the account from 1000:1000 to 1001:1001 before the
+					// real setup runner installs agents into the existing home, and
+					// host-owned dirs follow the install.
+					id, err := buildSmokeSpecializedDockerfile(t, t.Context(), client, owned,
+						userIdentity{uid: 1001, gid: 1001}, []string{"/home/user/.claude", "/home/user/.local/share"})
+					if err != nil {
+						t.Fatalf("building with host owner 1001:1001: %v", err)
+					}
+					// This build-only image has no consumer. Remove it and its unused
+					// parent layers before building the other foreign fixtures.
+					t.Cleanup(func() { removeSmokeImageIfPresent(t, context.WithoutCancel(t.Context()), client, id) })
+					// The image carries the final ownership, so startup rewrites nothing.
+					// Content shared with md-share keeps its owner; the rest moves, and
+					// re-owned md-share entries keep that group.
+					out, err := client.Runtime.Run(t.Context(), "", "run", "--rm", "-w", "/home/user", id, "sh", "-c", smokeMovedAccountCheck)
+					if err != nil {
+						t.Fatalf("inspecting the host-owned build: %v\n%s", err, out)
+					}
+					want := "1001\n1001\n1001 65520\n" +
+						"1000:65520 .local/bin/shared\n1001:1001 .config/tool/token\n1001:1001 .profile\n" +
+						"1001:65520 repo\n1001:65520 repo/.git\n1001:65520 go/pkg/mod/example.com"
+					if got := strings.TrimSpace(out); got != want {
+						t.Errorf("moved account state = %q, want %q", got, want)
+					}
+				})
+
+				t.Run("identity_collision", func(t *testing.T) {
+					// Mapping md's account onto an identity that another account holds
+					// would share that account's files: the build must fail naming it,
+					// whether it creates the account or moves the existing one.
+					for _, tc := range []struct {
+						name, base string
+						user       userIdentity
+						owner      string
+					}{
+						{"created", reduced, app, "app"},
+						{"moved", owned, userIdentity{uid: 65534, gid: 1001}, "nobody"},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							id, err := buildSmokeSpecializedDockerfile(t, t.Context(), client, tc.base, tc.user, nil)
+							if err == nil {
+								removeSmokeImageIfPresent(t, t.Context(), client, id)
+								t.Fatalf("building with the UID/GID of %s (%s) succeeded", tc.owner, tc.user.owner())
+							}
+							if want := fmt.Sprintf("md cannot map user to host UID %d: it is already used by '%s'", tc.user.uid, tc.owner); !strings.Contains(err.Error(), want) {
+								t.Errorf("build error does not contain %q:\n%v", want, err)
+							}
+						})
+					}
+				})
+
+				t.Run("reduced_image_reaches_ssh", func(t *testing.T) {
+					ct := launchSmokeContainer(t, t.Context(), client, reduced, rt+"-debian-slim", false)
+
+					// The specialized build provisions the account, since the base image has
+					// none, and resets the base image's USER and ENTRYPOINT: otherwise the
+					// build runs as `app` and the container runs /bin/false instead of sshd.
+					logs, err := client.Runtime.Run(t.Context(), "", "logs", ct.Name)
+					if err != nil {
+						t.Fatalf("logs: %v", err)
+					}
+					// The specialized build placed the account at md's identity, so
+					// startup only verifies it.
+					wantUID, wantGID := smokeContainerUser(t, client)
+					for _, want := range []string{
+						fmt.Sprintf("using existing user account (UID/GID %d:%d)", wantUID, wantGID),
+						// The reduced image has neither Xvnc nor DBus: unrequested
+						// subsystems must be skipped, not fail startup.
+						"MD_DISPLAY not set, skipping X/VNC startup",
+						"Skipping DBus",
+					} {
+						if !strings.Contains(logs, want) {
+							t.Errorf("container log does not contain %q:\n%s", want, logs)
+						}
+					}
+
+					sshdCommand, err := client.Runtime.Run(t.Context(), "", "exec", ct.Name, "bash", "-lc",
+						`pid=$(</run/sshd.pid); tr '\0' '\n' <"/proc/$pid/cmdline"`)
+					if err != nil {
+						t.Fatalf("reading sshd command line: %v", err)
+					}
+					for _, want := range []string{"MaxSessions=64", "MaxStartups=64:30:128"} {
+						if !strings.Contains(sshdCommand, want) {
+							t.Errorf("sshd command line does not contain %q:\n%s", want, sshdCommand)
+						}
+					}
+
+					wantOwner := fmt.Sprintf("%d:%d", wantUID, wantGID)
+					out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil,
+						"id -un; id -u; id -g; stat -c %u:%g /home/user /home/user/.ssh/authorized_keys; git --version"))
+					if err != nil {
+						t.Fatalf("inspecting reduced container: %v", err)
+					}
+					lines := strings.Split(strings.TrimSpace(out), "\n")
+					if len(lines) != 6 {
+						t.Fatalf("expected 6 lines of container state, got %d:\n%s", len(lines), out)
+					}
+					for i, want := range []string{"user", strconv.Itoa(wantUID), strconv.Itoa(wantGID), wantOwner, wantOwner} {
+						if got := strings.TrimSpace(lines[i]); got != want {
+							t.Errorf("container state line %d = %q, want %q", i+1, got, want)
+						}
+					}
+					if got := strings.TrimSpace(lines[5]); !strings.HasPrefix(got, "git version") {
+						t.Errorf("git --version = %q, want a git version (md's post-SSH provisioning needs git)", got)
+					}
+				})
+
+				t.Run("repo_workflow", func(t *testing.T) {
+					// md pushes a repository over SSH into a tree it initializes as
+					// `user`, so this covers a home the specialized build created for an account
+					// the base image never had.
+					repo := createSmokeGitRepo(t)
+					cp := "/home/user/src/smoke-" + rt + "-debian-slim-repo"
+					ct := launchSmokeRepoContainer(t, t.Context(), client, reduced, nil, &Repo{
+						GitRoot:       repo,
+						Branches:      []string{"main"},
+						ContainerPath: cp,
+					})
+
+					// The refs md pushed and the resulting working tree survived the
+					// transfer.
+					mainCommit := runSmokeGit(t, t.Context(), repo, "rev-parse", "refs/remotes/origin/main")
+					assertSmokeContainerGitRef(t, ct, cp, "refs/remotes/origin/main", mainCommit)
+					assertSmokeContainerNoDiff(t, ct, RepoTarget{})
+
+					// Everything md created for the account must belong to `user`: the
+					// base image has no `user`; the specialized build creates it before
+					// installing coding agents.
+					out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil,
+						"stat -c %U:%G "+cp+" && find "+cp+" -not -user user -print"))
+					if err != nil {
+						t.Fatalf("checking ownership of %s: %v\n%s", cp, err, out)
+					}
+					lines := strings.Split(strings.TrimSpace(out), "\n")
+					if len(lines) == 0 || lines[0] != "user:user" {
+						t.Errorf("%s owner = %q, want user:user", cp, out)
+					} else if len(lines) > 1 {
+						t.Errorf("paths not owned by user:\n%s", strings.Join(lines[1:], "\n"))
+					}
+
+					// A clone and a commit in the container prove `user` can read and
+					// write the repository, not merely have refs pushed at it. The
+					// identity is explicit because the host identity may be unset.
+					runSmokeContainerGit(t, ct, cp, "-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid",
+						"commit", "-q", "--allow-empty", "-m", "smoke commit")
+					head := runSmokeContainerGit(t, ct, cp, "rev-parse", "HEAD")
+					clone := "/home/user/src/smoke-" + rt + "-debian-slim-clone"
+					runSmokeContainerGit(t, ct, cp, "clone", "--quiet", ".", clone)
+					if got := runSmokeContainerGit(t, ct, clone, "rev-parse", "HEAD"); got != head {
+						t.Errorf("clone HEAD = %q, want %q", got, head)
+					}
+				})
+
+				t.Run("missing_requested_capability", func(t *testing.T) {
+					// -display on an image without Xvnc must leave a container that exited
+					// nonzero, naming the capability and the option. Launch itself may fail:
+					// Docker drops the port bindings of a container that exited before md
+					// read them, so md reports that failure with the container log attached.
+					ct := newSmokeContainer(t, t.Context(), client, "md-smoke-debian-slim-display")
+					opts := &StartOpts{BaseImage: reduced, Display: true, Quiet: true}
+					launchErr := ct.Launch(t.Context(), io.Discard, io.Discard, opts)
+					if launchErr != nil && !strings.Contains(launchErr.Error(), "desktop capability") {
+						// The container never came to exist, so this is not the rejection
+						// under test: fail with the original error.
+						t.Fatalf("Launch: %v", launchErr)
+					}
+					code, logs := waitForSmokeContainerExit(t, t.Context(), client, ct.Name)
+					if code != 1 {
+						t.Errorf("exit code = %d, want 1:\n%s", code, logs)
+					}
+					for _, want := range []string{"the desktop capability is missing", "startxfce4", "-display"} {
+						if !strings.Contains(logs, want) {
+							t.Errorf("container log does not contain %q:\n%s", want, logs)
+						}
+					}
+				})
+
+				t.Run("missing_mandatory_capability", func(t *testing.T) {
+					// Plain debian:stable-slim has no sshd at all, so the specialized image
+					// must not build: failing here names what is missing before any
+					// container exists.
+					platform := Platform("").Resolve()
+					removeSmokeImageIfPresent(t, t.Context(), client, userImageName(slim, activeCacheKey(nil, client.Home), platform.String()))
+					_, err := client.Warmup(t.Context(), io.Discard, io.Discard, &WarmupOpts{BaseImage: slim, Quiet: true})
+					if err == nil {
+						t.Fatal("expected the specialized image build to fail for a base image without sshd")
+					}
+					if !strings.Contains(err.Error(), "sshd") {
+						t.Errorf("build failure does not name the missing capability:\n%v", err)
+					}
+				})
+			})
 
 			// Fetch md-user upfront so all subtests can reuse it.
 			baseImage := ensureImages(t, t.Context(), client)
@@ -1377,232 +1604,6 @@ func TestSmoke(t *testing.T) {
 						t.Errorf("label %s missing from md-user-local", label)
 					}
 				}
-			})
-
-			// Foreign base images: md must run on an image it does not control.
-			// debian:stable-slim is the reference Debian-family base for both halves
-			// of the md startup capability contract: an image that satisfies it reaches
-			// SSH however hostile the metadata it inherited, and an image that cannot
-			// carry md fails its own build, naming the missing capability.
-			t.Run("foreign_base", func(t *testing.T) {
-				if rt == "podman" {
-					// newSmokeClient gives Podman a private store. All preceding
-					// containers have been purged; release their base, mapped layers,
-					// build cache and untagged fork snapshots before installing agents
-					// in foreign images. build_image starts after this serial group.
-					if err := checkSmokePodmanStore(t.Context(), client); err != nil {
-						t.Fatal(err)
-					}
-					if out, err := client.Runtime.Run(t.Context(), "", "system", "prune", "--all", "--force"); err != nil {
-						t.Fatalf("prune isolated smoke store: %v\n%s", err, out)
-					}
-					client.invalidateImageBuildCache()
-				}
-				slim := "debian:stable-slim"
-				reducedUID, reducedGID := smokeContainerUser(t, client)
-				reducedDockerfile, app := smokeForeignReducedDockerfile(reducedUID, reducedGID)
-				reduced := ensureSmokeFixture(t, t.Context(), client, "debian-slim", reducedDockerfile)
-
-				owned := ensureSmokeFixture(t, t.Context(), client, "debian-slim-user", smokeForeignUserDockerfile)
-				prebuildSpecializedImage(t, t.Context(), client, reduced, nil)
-				t.Run("host_owned_build_setup", func(t *testing.T) {
-					if rt == "podman" {
-						// identity.sh moves the account the same way under either builder,
-						// and rootless Podman never moves it: Docker's run covers the move
-						// without a second coding-agent install.
-						t.Skip("Docker covers the moved-account build")
-					}
-					// The build moves the account from 1000:1000 to 1001:1001 before the
-					// real setup runner installs agents into the existing home, and
-					// host-owned dirs follow the install.
-					id, err := buildSmokeSpecializedDockerfile(t, t.Context(), client, owned,
-						userIdentity{uid: 1001, gid: 1001}, []string{"/home/user/.claude", "/home/user/.local/share"})
-					if err != nil {
-						t.Fatalf("building with host owner 1001:1001: %v", err)
-					}
-					// This build-only image has no consumer. Remove it and its unused
-					// parent layers before building the other foreign fixtures.
-					t.Cleanup(func() { removeSmokeImageIfPresent(t, context.WithoutCancel(t.Context()), client, id) })
-					// The image carries the final ownership, so startup rewrites nothing.
-					// Content shared with md-share keeps its owner; the rest moves, and
-					// re-owned md-share entries keep that group.
-					out, err := client.Runtime.Run(t.Context(), "", "run", "--rm", "-w", "/home/user", id, "sh", "-c", smokeMovedAccountCheck)
-					if err != nil {
-						t.Fatalf("inspecting the host-owned build: %v\n%s", err, out)
-					}
-					want := "1001\n1001\n1001 65520\n" +
-						"1000:65520 .local/bin/shared\n1001:1001 .config/tool/token\n1001:1001 .profile\n" +
-						"1001:65520 repo\n1001:65520 repo/.git\n1001:65520 go/pkg/mod/example.com"
-					if got := strings.TrimSpace(out); got != want {
-						t.Errorf("moved account state = %q, want %q", got, want)
-					}
-				})
-
-				t.Run("identity_collision", func(t *testing.T) {
-					// Mapping md's account onto an identity that another account holds
-					// would share that account's files: the build must fail naming it,
-					// whether it creates the account or moves the existing one.
-					for _, tc := range []struct {
-						name, base string
-						user       userIdentity
-						owner      string
-					}{
-						{"created", reduced, app, "app"},
-						{"moved", owned, userIdentity{uid: 65534, gid: 1001}, "nobody"},
-					} {
-						t.Run(tc.name, func(t *testing.T) {
-							id, err := buildSmokeSpecializedDockerfile(t, t.Context(), client, tc.base, tc.user, nil)
-							if err == nil {
-								removeSmokeImageIfPresent(t, t.Context(), client, id)
-								t.Fatalf("building with the UID/GID of %s (%s) succeeded", tc.owner, tc.user.owner())
-							}
-							if want := fmt.Sprintf("md cannot map user to host UID %d: it is already used by '%s'", tc.user.uid, tc.owner); !strings.Contains(err.Error(), want) {
-								t.Errorf("build error does not contain %q:\n%v", want, err)
-							}
-						})
-					}
-				})
-
-				t.Run("reduced_image_reaches_ssh", func(t *testing.T) {
-					ct := launchSmokeContainer(t, t.Context(), client, reduced, rt+"-debian-slim", false)
-
-					// The specialized build provisions the account, since the base image has
-					// none, and resets the base image's USER and ENTRYPOINT: otherwise the
-					// build runs as `app` and the container runs /bin/false instead of sshd.
-					logs, err := client.Runtime.Run(t.Context(), "", "logs", ct.Name)
-					if err != nil {
-						t.Fatalf("logs: %v", err)
-					}
-					// The specialized build placed the account at md's identity, so
-					// startup only verifies it.
-					wantUID, wantGID := smokeContainerUser(t, client)
-					for _, want := range []string{
-						fmt.Sprintf("using existing user account (UID/GID %d:%d)", wantUID, wantGID),
-						// The reduced image has neither Xvnc nor DBus: unrequested
-						// subsystems must be skipped, not fail startup.
-						"MD_DISPLAY not set, skipping X/VNC startup",
-						"Skipping DBus",
-					} {
-						if !strings.Contains(logs, want) {
-							t.Errorf("container log does not contain %q:\n%s", want, logs)
-						}
-					}
-
-					sshdCommand, err := client.Runtime.Run(t.Context(), "", "exec", ct.Name, "bash", "-lc",
-						`pid=$(</run/sshd.pid); tr '\0' '\n' <"/proc/$pid/cmdline"`)
-					if err != nil {
-						t.Fatalf("reading sshd command line: %v", err)
-					}
-					for _, want := range []string{"MaxSessions=64", "MaxStartups=64:30:128"} {
-						if !strings.Contains(sshdCommand, want) {
-							t.Errorf("sshd command line does not contain %q:\n%s", want, sshdCommand)
-						}
-					}
-
-					wantOwner := fmt.Sprintf("%d:%d", wantUID, wantGID)
-					out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil,
-						"id -un; id -u; id -g; stat -c %u:%g /home/user /home/user/.ssh/authorized_keys; git --version"))
-					if err != nil {
-						t.Fatalf("inspecting reduced container: %v", err)
-					}
-					lines := strings.Split(strings.TrimSpace(out), "\n")
-					if len(lines) != 6 {
-						t.Fatalf("expected 6 lines of container state, got %d:\n%s", len(lines), out)
-					}
-					for i, want := range []string{"user", strconv.Itoa(wantUID), strconv.Itoa(wantGID), wantOwner, wantOwner} {
-						if got := strings.TrimSpace(lines[i]); got != want {
-							t.Errorf("container state line %d = %q, want %q", i+1, got, want)
-						}
-					}
-					if got := strings.TrimSpace(lines[5]); !strings.HasPrefix(got, "git version") {
-						t.Errorf("git --version = %q, want a git version (md's post-SSH provisioning needs git)", got)
-					}
-				})
-
-				t.Run("repo_workflow", func(t *testing.T) {
-					// md pushes a repository over SSH into a tree it initializes as
-					// `user`, so this covers a home the specialized build created for an account
-					// the base image never had.
-					repo := createSmokeGitRepo(t)
-					cp := "/home/user/src/smoke-" + rt + "-debian-slim-repo"
-					ct := launchSmokeRepoContainer(t, t.Context(), client, reduced, nil, &Repo{
-						GitRoot:       repo,
-						Branches:      []string{"main"},
-						ContainerPath: cp,
-					})
-
-					// The refs md pushed and the resulting working tree survived the
-					// transfer.
-					mainCommit := runSmokeGit(t, t.Context(), repo, "rev-parse", "refs/remotes/origin/main")
-					assertSmokeContainerGitRef(t, ct, cp, "refs/remotes/origin/main", mainCommit)
-					assertSmokeContainerNoDiff(t, ct, RepoTarget{})
-
-					// Everything md created for the account must belong to `user`: the
-					// base image has no `user`; the specialized build creates it before
-					// installing coding agents.
-					out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil,
-						"stat -c %U:%G "+cp+" && find "+cp+" -not -user user -print"))
-					if err != nil {
-						t.Fatalf("checking ownership of %s: %v\n%s", cp, err, out)
-					}
-					lines := strings.Split(strings.TrimSpace(out), "\n")
-					if len(lines) == 0 || lines[0] != "user:user" {
-						t.Errorf("%s owner = %q, want user:user", cp, out)
-					} else if len(lines) > 1 {
-						t.Errorf("paths not owned by user:\n%s", strings.Join(lines[1:], "\n"))
-					}
-
-					// A clone and a commit in the container prove `user` can read and
-					// write the repository, not merely have refs pushed at it. The
-					// identity is explicit because the host identity may be unset.
-					runSmokeContainerGit(t, ct, cp, "-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid",
-						"commit", "-q", "--allow-empty", "-m", "smoke commit")
-					head := runSmokeContainerGit(t, ct, cp, "rev-parse", "HEAD")
-					clone := "/home/user/src/smoke-" + rt + "-debian-slim-clone"
-					runSmokeContainerGit(t, ct, cp, "clone", "--quiet", ".", clone)
-					if got := runSmokeContainerGit(t, ct, clone, "rev-parse", "HEAD"); got != head {
-						t.Errorf("clone HEAD = %q, want %q", got, head)
-					}
-				})
-
-				t.Run("missing_requested_capability", func(t *testing.T) {
-					// -display on an image without Xvnc must leave a container that exited
-					// nonzero, naming the capability and the option. Launch itself may fail:
-					// Docker drops the port bindings of a container that exited before md
-					// read them, so md reports that failure with the container log attached.
-					ct := newSmokeContainer(t, t.Context(), client, "md-smoke-debian-slim-display")
-					opts := &StartOpts{BaseImage: reduced, Display: true, Quiet: true}
-					launchErr := ct.Launch(t.Context(), io.Discard, io.Discard, opts)
-					if launchErr != nil && !strings.Contains(launchErr.Error(), "desktop capability") {
-						// The container never came to exist, so this is not the rejection
-						// under test: fail with the original error.
-						t.Fatalf("Launch: %v", launchErr)
-					}
-					code, logs := waitForSmokeContainerExit(t, t.Context(), client, ct.Name)
-					if code != 1 {
-						t.Errorf("exit code = %d, want 1:\n%s", code, logs)
-					}
-					for _, want := range []string{"the desktop capability is missing", "startxfce4", "-display"} {
-						if !strings.Contains(logs, want) {
-							t.Errorf("container log does not contain %q:\n%s", want, logs)
-						}
-					}
-				})
-
-				t.Run("missing_mandatory_capability", func(t *testing.T) {
-					// Plain debian:stable-slim has no sshd at all, so the specialized image
-					// must not build: failing here names what is missing before any
-					// container exists.
-					platform := Platform("").Resolve()
-					removeSmokeImageIfPresent(t, t.Context(), client, userImageName(slim, activeCacheKey(nil, client.Home), platform.String()))
-					_, err := client.Warmup(t.Context(), io.Discard, io.Discard, &WarmupOpts{BaseImage: slim, Quiet: true})
-					if err == nil {
-						t.Fatal("expected the specialized image build to fail for a base image without sshd")
-					}
-					if !strings.Contains(err.Error(), "sshd") {
-						t.Errorf("build failure does not name the missing capability:\n%v", err)
-					}
-				})
 			})
 		})
 	}
