@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
 // newDocker returns a Docker runtime wrapper.
@@ -122,8 +121,8 @@ func (d *docker) checkBuildx(ctx context.Context) error {
 		}
 		break
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	// No timeout: on a loaded host the probe can take longer than any fixed
+	// bound, and a timeout would silently drop Docker from the runtimes.
 	if _, err := d.Run(ctx, "", "buildx", "version"); err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("checking Docker Buildx: %w", ctx.Err())

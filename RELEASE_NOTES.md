@@ -1,5 +1,7 @@
 # Pending md release notes
 
+- Runtime discovery no longer gives up on Docker after 5 seconds of `docker buildx version`. On a loaded host the
+  check timed out and md silently fell back to Podman, so `md prune` and caic skipped Docker.
 - `md prune` and `Client.PruneImages` remove untagged md images again on Docker 29, which stopped listing untagged
   images by default. Each rebuild of a specialized image left the previous build behind, so disk use grew by the
   image size per rebuild. Run `md prune` once after upgrading to reclaim them.
