@@ -47,11 +47,11 @@ import (
 // DefaultBaseImage is the base image used when none is specified.
 const DefaultBaseImage = "ghcr.io/caic-xyz/md-user"
 
-// ErrDiffFound is returned by Container.Diff when its Git arguments request an
+// ErrDiffFound is returned by [Container.Diff] when its Git arguments request an
 // exit status for differences and at least one difference is found.
 var ErrDiffFound = errors.New("differences found")
 
-// ErrUnmappedShallow is returned by Container.FetchUnmapped when the
+// ErrUnmappedShallow is returned by [Container.FetchUnmapped] when the
 // container repository is a shallow clone whose base commit the host
 // repository lacks, so Git refused its refs. Fetching the host repository's
 // origin usually provides that commit; otherwise run git fetch --unshallow in
@@ -271,7 +271,7 @@ type Repo struct {
 	Branches []string `json:"branches"`
 	// ContainerPath is the absolute destination path inside the
 	// container, e.g. "/home/user/src/github/caic". When empty,
-	// populateContainerPath fills it from filepath.Base(GitRoot).
+	// populateContainerPath fills it from [filepath.Base](GitRoot).
 	// When two repos share the same basename, resolveContainerPaths
 	// disambiguates using relative paths from /home/user/src.
 	// Callers may set it explicitly to override.
@@ -1060,7 +1060,7 @@ func writeForkHostBranchConfig(ctx context.Context, g *git.Checkout, branch stri
 type StartOpts struct {
 	// BaseImage is the full Docker image reference (e.g.
 	// "ghcr.io/caic-xyz/md-user:v0.7.1" or "myregistry/custom:tag"). When empty,
-	// DefaultBaseImage is used.
+	// [DefaultBaseImage] is used.
 	BaseImage string
 	// Platform is the Linux container platform, e.g. "linux/amd64" or
 	// "linux/arm64". Empty means use the host's native platform.
@@ -2132,7 +2132,7 @@ func (c *Container) FetchRecursive(ctx context.Context, stdout, stderr io.Writer
 // RepoTarget selects a configured repository or one of its initialized
 // submodules for Push, Pull, and Diff. The zero value selects the first
 // configured repository. Each operation resolves its target independently
-// and leaves [Container.Repos] unchanged.
+// and leaves [Container].Repos unchanged.
 type RepoTarget struct {
 	// RepoIndex identifies the configured repository in Container.Repos.
 	RepoIndex int

@@ -145,16 +145,16 @@ const (
 
 // DiscoverOptions configures the runtime selection and CLI environment.
 type DiscoverOptions struct {
-	Name       RuntimeName // RuntimeAuto selects both Docker and Podman.
+	Name       RuntimeName // [RuntimeAuto] selects both Docker and Podman.
 	Executable string      // Optional CLI path for an explicitly selected runtime. Defaults to a PATH lookup.
 	Env        []string    // Environment overrides for the probe and subsequent CLI calls.
 }
 
 // Discover returns installed runtimes in preference order. Docker requires
-// Buildx and enabled BuildKit. RuntimeAuto skips Docker with a warning when
+// Buildx and enabled BuildKit. [RuntimeAuto] skips Docker with a warning when
 // Podman is available and returns the Docker error otherwise. An explicit
 // selection returns an error if its executable or prerequisites are missing.
-// A nil logger uses slog.Default.
+// A nil logger uses [slog.Default].
 func Discover(ctx context.Context, logger *slog.Logger, opts DiscoverOptions) ([]Runtime, error) {
 	name := opts.Name
 	names := []RuntimeName{RuntimeDocker, RuntimePodman}

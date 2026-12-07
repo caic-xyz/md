@@ -125,7 +125,7 @@ const specializedBuildContextPrefix = "rsc/specialized"
 // New creates a Client with global MD tool config and initialises SSH
 // infrastructure (keys, authorized_keys, config.d include).
 //
-// When logger is nil, slog.Default() is used. When rt is nil, New discovers
+// When logger is nil, [slog.Default]() is used. When rt is nil, New discovers
 // Docker or Podman using ctx.
 func New(ctx context.Context, logger *slog.Logger, rt containers.Runtime, stdout io.Writer) (*Client, error) {
 	return newClient(ctx, "", logger, rt, stdout)
@@ -255,7 +255,7 @@ type Client struct {
 	imageBuildCache *imageBuildCacheEntry
 }
 
-// Close implements io.Closer.
+// Close implements [io.Closer].
 func (c *Client) Close() error {
 	return nil
 }
@@ -416,7 +416,7 @@ func (c *Client) BuildImage(ctx context.Context, stdout, stderr io.Writer, platf
 // WarmupOpts configures base image warmup.
 type WarmupOpts struct {
 	// BaseImage is the full Docker image reference. When empty,
-	// DefaultBaseImage+":latest" is used.
+	// [DefaultBaseImage]+":latest" is used.
 	BaseImage string
 	// Platform is the Linux container platform. Empty means use the host's
 	// native platform.
