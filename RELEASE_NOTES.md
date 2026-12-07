@@ -1,5 +1,8 @@
 # Pending md release notes
 
+- `md prune` and `Client.PruneImages` remove untagged md images again on Docker 29, which stopped listing untagged
+  images by default. Each rebuild of a specialized image left the previous build behind, so disk use grew by the
+  image size per rebuild. Run `md prune` once after upgrading to reclaim them.
 - `md stop`, the stop before `md fork`, and runtime shutdown return immediately instead of waiting 10 seconds for the
   runtime to kill the container. Containers created by an earlier md keep the old entrypoint and still wait; recreate
   them to get the fix.

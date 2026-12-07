@@ -478,24 +478,30 @@ func (c *Client) PruneImages(ctx context.Context, stdout, stderr io.Writer) ([]s
 	defer c.buildMu.Unlock()
 	defer c.invalidateImageBuildCache()
 	// Select images by the md.image_type label rather than by name prefix so
-	// untagged (dangling) fork snapshots, left behind after their container is
-	// removed, are still discovered.
-	out, err := c.Runtime.Run(ctx, "", "images", "--format", "{{.ID}}\t{{.Repository}}", "--filter", "label=md.image_type")
-	if err != nil {
-		return nil, fmt.Errorf("listing images: %w", err)
-	}
+	// untagged (dangling) images are still discovered: specialized builds whose
+	// tag a rebuild moved, and fork snapshots left behind after their container
+	// is removed. Docker 29 omits untagged images from a plain listing, so list
+	// tagged and dangling images separately. --all would also list the labeled
+	// intermediate layers of Podman and legacy Docker builds, which rmi refuses
+	// because they have children.
 	type candidate struct{ id, name string }
 	var candidates []candidate
-	for line := range strings.SplitSeq(out, "\n") {
-		id, name, ok := strings.Cut(line, "\t")
-		id, name = strings.TrimSpace(id), strings.TrimSpace(name)
-		if !ok || id == "" {
-			continue
+	for _, filter := range []string{"dangling=false", "dangling=true"} {
+		out, err := c.Runtime.Run(ctx, "", "images", "--format", "{{.ID}}\t{{.Repository}}", "--filter", "label=md.image_type", "--filter", filter)
+		if err != nil {
+			return nil, fmt.Errorf("listing images: %w", err)
 		}
-		if name == "<none>" {
-			name = ""
+		for line := range strings.SplitSeq(out, "\n") {
+			id, name, ok := strings.Cut(line, "\t")
+			id, name = strings.TrimSpace(id), strings.TrimSpace(name)
+			if !ok || id == "" {
+				continue
+			}
+			if name == "<none>" {
+				name = ""
+			}
+			candidates = append(candidates, candidate{id: id, name: name})
 		}
-		candidates = append(candidates, candidate{id: id, name: name})
 	}
 	if len(candidates) == 0 {
 		return nil, nil

@@ -643,6 +643,28 @@ func TestClient(t *testing.T) {
 	})
 	t.Run("PruneImages", func(t *testing.T) {
 		t.Parallel()
+		t.Run("untagged", func(t *testing.T) {
+			t.Parallel()
+			// Docker 29 omits untagged images from a listing without --all;
+			// dangling=true still lists them.
+			rt := &danglingImageRuntime{
+				tagged:   "sha256:tagged\tmd-specialized-current",
+				dangling: "sha256:old\t<none>\nsha256:snapshot\t<none>\nsha256:inuse\t<none>",
+				inUse:    "sha256:inuse",
+			}
+			c := &Client{Runtime: rt}
+			removed, err := c.PruneImages(t.Context(), io.Discard, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"md-specialized-current", "sha256:old", "sha256:snapshot"}
+			if !slices.Equal(removed, want) {
+				t.Errorf("removed = %v, want %v", removed, want)
+			}
+			if !slices.Equal(rt.removed, want) {
+				t.Errorf("rmi = %v, want %v", rt.removed, want)
+			}
+		})
 		for _, operation := range []string{"Fork", "Launch"} {
 			t.Run(operation, func(t *testing.T) {
 				t.Parallel()
@@ -1222,6 +1244,35 @@ func (r *retagRuntime) Run(ctx context.Context, dir string, args ...string) (str
 	return r.imageDecisionRuntime.Run(ctx, dir, args...)
 }
 
+// danglingImageRuntime lists md images the way Docker 29 does: untagged images
+// appear only under the dangling=true filter.
+type danglingImageRuntime struct {
+	containers.Runtime
+
+	tagged   string
+	dangling string
+	inUse    string
+	removed  []string
+}
+
+func (r *danglingImageRuntime) Run(_ context.Context, _ string, args ...string) (string, error) {
+	switch args[0] {
+	case "images":
+		if slices.Contains(args, "dangling=true") {
+			return r.dangling, nil
+		}
+		return r.tagged, nil
+	case "ps":
+		return r.inUse, nil
+	case "rmi":
+		r.removed = append(r.removed, args[1])
+		return "", nil
+	case "builder":
+		return "", nil
+	}
+	return "", fmt.Errorf("unexpected command: %s", strings.Join(args, " "))
+}
+
 // launchPruneRuntime pauses container creation to exercise concurrent pruning.
 type launchPruneRuntime struct {
 	*imageDecisionRuntime
@@ -1234,7 +1285,7 @@ type launchPruneRuntime struct {
 }
 
 func (r *launchPruneRuntime) Run(ctx context.Context, dir string, args ...string) (string, error) {
-	if args[0] == "images" {
+	if args[0] == "images" && slices.Contains(args, "dangling=false") {
 		close(r.pruning)
 	}
 	if args[0] == "commit" {
@@ -1346,7 +1397,7 @@ func (r *imageDecisionRuntime) RemoveContainer(ctx context.Context, name string)
 func (r *imageDecisionRuntime) Run(_ context.Context, _ string, args ...string) (string, error) {
 	switch args[0] {
 	case "images":
-		if r.missing {
+		if r.missing || slices.Contains(args, "dangling=true") {
 			return "", nil
 		}
 		return r.imageID + "\t" + r.imageName, nil
