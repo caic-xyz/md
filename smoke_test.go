@@ -38,31 +38,19 @@ func newSmokeClient(t *testing.T, rt string) *Client {
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatalf("create containers config dir: %v", err)
 	}
+	graphRoot := filepath.Join(tmpHome, ".local", "share", "containers", "storage")
+	runRoot := filepath.Join(tmp, "runroot")
 	storageConf := "[storage]\n"
 	storageConf += "driver = \"overlay\"\n"
-	storageConf += "graphroot = \"" + filepath.ToSlash(tmpHome) + "/.local/share/containers/storage\"\n"
-	storageConf += "runroot = \"" + filepath.ToSlash(tmp) + "/runroot\"\n"
+	storageConf += "graphroot = \"" + filepath.ToSlash(graphRoot) + "\"\n"
+	storageConf += "runroot = \"" + filepath.ToSlash(runRoot) + "\"\n"
 	if err := os.WriteFile(filepath.Join(cfgDir, "storage.conf"), []byte(storageConf), 0o600); err != nil {
 		t.Fatalf("write storage.conf: %v", err)
 	}
 
-	// Rootless Podman keeps its pause process, alive file and tmp dir under
-	// XDG_RUNTIME_DIR, and `system reset` kills and deletes them. Concurrent
-	// smoke groups each get their own so one group's cleanup cannot reset
-	// another's running containers. Podman 4 binds rootlessport's socket at
-	// $XDG_RUNTIME_DIR/libpod/tmp/rootlessport<N>/.bp.sock, which under
-	// t.TempDir comes within a few bytes of the Unix socket path limit.
-	runtimeDir, err := os.MkdirTemp("", "md-xdg-") //nolint:usetesting // t.TempDir's path is too long for Podman's sockets.
-	if err != nil {
-		t.Fatalf("create runtime dir: %v", err)
-	}
-	// Registered before the reset cleanup below, so it runs after it.
-	t.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
-
 	logger := logtest.New(t)
 	clientEnv := []string{
 		"HOME=" + tmpHome,
-		"XDG_RUNTIME_DIR=" + runtimeDir,
 		"GIT_SSH_COMMAND=ssh -F " + filepath.Join(tmpHome, ".ssh", "config"),
 		"XDG_CONFIG_HOME=" + filepath.Join(tmpHome, ".config"),
 		// Force the private store for rootful Podman too, and override any
@@ -79,9 +67,12 @@ func newSmokeClient(t *testing.T, rt string) *Client {
 	}
 	client.env = clientEnv
 
-	// podman system reset cleans up overlay storage before t.TempDir removal,
-	// avoiding permission errors. Removing a large image can take over two minutes
-	// on a loaded CI runner.
+	// Remove the private store before t.TempDir removal: under rootless Podman
+	// its files belong to subordinate IDs the test process cannot delete. `podman system reset`
+	// would also kill the user's rootless pause process and delete the libpod
+	// tmp dir, which every concurrent smoke store shares, so the cleanup
+	// removes only this store's containers and directories. Removing a large
+	// store can take over two minutes on a loaded CI runner.
 	if rt == "podman" {
 		if err := checkSmokePodmanStore(t.Context(), client); err != nil {
 			t.Fatal(err)
@@ -93,8 +84,22 @@ func newSmokeClient(t *testing.T, rt string) *Client {
 				t.Error(err)
 				return
 			}
-			if _, err := client.Runtime.Run(ctx, "", "system", "reset", "-f"); err != nil {
-				t.Errorf("podman system reset cleanup: %v", errors.Join(err, ctx.Err()))
+			if _, err := client.Runtime.Run(ctx, "", "rm", "--all", "--force", "--time", "0"); err != nil {
+				t.Errorf("remove smoke containers: %v", errors.Join(err, ctx.Err()))
+			}
+			info, err := client.Runtime.Info(ctx)
+			if err != nil {
+				t.Errorf("remove private smoke store: %v", err)
+				return
+			}
+			if !info.Rootless {
+				return // The test process owns the store and t.TempDir removes it.
+			}
+			// The overlay driver keeps graphroot/overlay mounted in the rootless
+			// mount namespace; unmount it there before removing the store.
+			script := `umount "$1/overlay" 2>/dev/null; rm -rf "$1" "$2"`
+			if _, err := client.Runtime.Run(ctx, "", "unshare", "sh", "-c", script, "sh", graphRoot, runRoot); err != nil {
+				t.Errorf("remove private smoke store: %v", errors.Join(err, ctx.Err()))
 			}
 		})
 	}
