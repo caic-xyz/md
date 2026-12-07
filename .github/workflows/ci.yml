@@ -91,10 +91,21 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: x
     steps:
-      - name: Relocate Docker storage
+      - name: Configure Docker storage
         if: matrix.runtime == 'docker'
+        # md fork commits a container. Only the overlay2 graph driver with
+        # native diff archives just the writable layer; the containerd image
+        # store, the default for a fresh Docker 29 data root, walks the whole
+        # image. Native diff needs overlay redirect_dir off, and metacopy off
+        # because the kernel turns redirect_dir on for metacopy. The smoke
+        # test logs the resulting driver status.
         run: |
+          sudo modprobe overlay
+          grep -H . /sys/module/overlay/parameters/{metacopy,redirect_dir}
+          echo N | sudo tee /sys/module/overlay/parameters/{metacopy,redirect_dir} > /dev/null
           sudo systemctl stop docker.service docker.socket containerd.service
+          sudo mkdir -p /etc/docker
+          echo '{"features": {"containerd-snapshotter": false}}' | sudo tee /etc/docker/daemon.json
           sudo rm -rf /var/lib/docker
           sudo mkdir -p /mnt/docker
           sudo ln -s /mnt/docker /var/lib/docker

@@ -83,6 +83,17 @@ func newSmokeClient(t *testing.T, rt string) *Client {
 			}
 		})
 	}
+	// Fork commits a container; it reads only the writable layer when the
+	// status reports "Native Overlay Diff" true, and walks the image otherwise.
+	storageFormat := "{{.Driver}} {{json .DriverStatus}}"
+	if rt == "podman" {
+		storageFormat = "{{.Store.GraphDriverName}} {{json .Store.GraphStatus}}"
+	}
+	storage, err := client.Runtime.Run(t.Context(), "", "info", "--format", storageFormat)
+	if err != nil {
+		t.Fatalf("%s info: %v", rt, err)
+	}
+	t.Logf("%s storage: %s", rt, storage)
 	return client
 }
 

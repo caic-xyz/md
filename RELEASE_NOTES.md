@@ -38,3 +38,25 @@
 - The container's `~/src/AGENTS.md` asks the agent to commit its work in repositories it clones under `~/src`, and no
   longer asks it to list them in its final reply.
 - Library: `md.New` and `containers.Discover` now return an error when `logger` is `nil` instead of falling back to `slog.Default()`. Pass an explicit `*slog.Logger` (such as `slog.New(slog.DiscardHandler)` or `slog.Default()`).
+
+## Documentation updates
+
+- In the `md fork` section of `docs.caic.xyz/md/commands.md`, state which storage setups make forks fast. `md fork`
+  commits the container, running or stopped, which takes seconds only when the runtime archives just the container's
+  writable layer; otherwise it reads every file of the image, which takes minutes for md-user. Check with `docker info`
+  or `podman info`: fast forks need the `overlay2` (Docker) or `overlay` (Podman) driver with
+  `Native Overlay Diff: true`.
+  - Docker Engine 29 and later use the containerd image store on a fresh install, and its commit always reads the
+    whole image. Set `"features": {"containerd-snapshotter": false}` in `/etc/docker/daemon.json` and restart the
+    daemon to use overlay2. Switching image stores hides the images and containers of the other store until you
+    switch back.
+  - Docker's overlay2 and rootful Podman use native diff only when the kernel's overlay `redirect_dir` feature is
+    off. Check `/sys/module/overlay/parameters/redirect_dir` and `metacopy`; metacopy turns `redirect_dir` on. To keep
+    both off across reboots, add `options overlay redirect_dir=N metacopy=N` to `/etc/modprobe.d/` when overlay is a
+    module, or `overlay.redirect_dir=N overlay.metacopy=N` to the kernel command line when it is built in. As root,
+    `echo N > /sys/module/overlay/parameters/redirect_dir` (and the same for `metacopy`) turns them off until reboot,
+    but each runtime decides once: restart dockerd afterwards; rootful Podman caches its decision in its run root, so
+    reboot with the persistent setting, or delete the `native-diff(…)-false` file in `/run/containers/storage/overlay`.
+  - Rootless Podman uses native diff when it mounts overlay itself, which needs Linux 5.13 or later and a storage
+    directory not on overlay or a network file system. With `fuse-overlayfs` as `mount_program`, for example when
+    running Podman inside an md container, every commit reads the whole image.
