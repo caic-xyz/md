@@ -20,8 +20,9 @@
   commands via `-o` without writing `ControlMaster` directives into `~/.ssh/config.d/<container>.conf`, keeping
   interactive user SSH sessions isolated. When set, internal Git-over-SSH commands set `GIT_SSH_COMMAND` (appending
   to any existing `GIT_SSH_COMMAND` or defaulting to `ssh`, which takes precedence over `GIT_SSH` and
-  `core.sshCommand`). The `-control-master` socket path stays within macOS's 104-byte Unix domain socket path limit
-  under long `TMPDIR` values or container names.
+  `core.sshCommand`). The `-control-master` socket now lives in a `0700` per-user directory (`<tmpdir>/md-<uid>` or
+  `/tmp/md-<uid>`) and stays within macOS's 104-byte Unix domain socket path limit under long `TMPDIR` values or
+  container names.
 - Generated `~/.ssh/config.d/<container>.conf` files now set `ServerAliveInterval 0`, overriding any global `Host *`
   keepalive settings in `~/.ssh/config` so local container SSH sessions and `ControlMaster` sockets do not drop during
   host swap stalls.

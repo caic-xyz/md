@@ -7,6 +7,7 @@
 package md
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -104,15 +105,16 @@ func TestControlSocketPath(t *testing.T) {
 		}
 	}
 
+	uidDir := fmt.Sprintf("md-%d", os.Getuid())
 	t.Run("macos_tmpdir_long_container_name", func(t *testing.T) {
-		// macOS per-user TMPDIR (~49 chars) must stay private via hashed name
-		// rather than falling back to shared /tmp.
+		// macOS per-user TMPDIR (~49 chars) plus /md-<uid> stays in TMPDIR via hashed name.
 		dir := "/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T"
 		t.Setenv("TMPDIR", dir)
 		p := controlSocketPath("md-" + strings.Repeat("a", 50))
 		checkLimit(t, p)
-		if !strings.HasPrefix(p, dir+"/md-") || !strings.HasSuffix(p, ".sock") {
-			t.Fatalf("controlSocketPath = %q, want prefix %q and suffix %q", p, dir+"/md-", ".sock")
+		wantPrefix := dir + "/" + uidDir + "/md-"
+		if !strings.HasPrefix(p, wantPrefix) || !strings.HasSuffix(p, ".sock") {
+			t.Fatalf("controlSocketPath = %q, want prefix %q and suffix %q", p, wantPrefix, ".sock")
 		}
 	})
 
@@ -120,8 +122,19 @@ func TestControlSocketPath(t *testing.T) {
 		t.Setenv("TMPDIR", "/var/folders/xx/"+strings.Repeat("a", 70)+"/T")
 		p := controlSocketPath("md-my-project-12345678")
 		checkLimit(t, p)
-		if !strings.HasPrefix(p, "/tmp/md-") || !strings.HasSuffix(p, ".sock") {
-			t.Fatalf("controlSocketPath with long TMPDIR = %q, want /tmp/md-<hash>.sock", p)
+		wantPrefix := "/tmp/" + uidDir + "/md-"
+		if !strings.HasPrefix(p, wantPrefix) || !strings.HasSuffix(p, ".sock") {
+			t.Fatalf("controlSocketPath with long TMPDIR = %q, want prefix %q", p, wantPrefix)
+		}
+	})
+
+	t.Run("relative_tmpdir", func(t *testing.T) {
+		t.Setenv("TMPDIR", "rel")
+		p := controlSocketPath("md-test")
+		checkLimit(t, p)
+		want := "/tmp/" + uidDir + "/md-md-test.sock"
+		if p != want {
+			t.Fatalf("controlSocketPath with relative TMPDIR = %q, want %q", p, want)
 		}
 	})
 
@@ -146,8 +159,9 @@ func TestControlSocketPath(t *testing.T) {
 		longName := "md-" + strings.Repeat("y", 90)
 		p := controlSocketPath(longName)
 		checkLimit(t, p)
-		if !strings.HasPrefix(p, "/tmp/md-") || !strings.HasSuffix(p, ".sock") {
-			t.Fatalf("controlSocketPath = %q, want /tmp/md-*.sock", p)
+		wantPrefix := "/tmp/" + uidDir + "/md-"
+		if !strings.HasPrefix(p, wantPrefix) || !strings.HasSuffix(p, ".sock") {
+			t.Fatalf("controlSocketPath = %q, want prefix %q", p, wantPrefix)
 		}
 	})
 }
@@ -166,6 +180,9 @@ func TestCleanupControlSocketRemovesStaleSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	sock := controlSocketPath(containerName)
+	if err := ensureControlSocketDir(filepath.Dir(sock)); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(sock, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}

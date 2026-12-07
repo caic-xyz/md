@@ -79,11 +79,15 @@ func ensurePublicKey(privPath string) error {
 // OpenSSH appends its 17-byte atomic temporary suffix ("." + 16 random chars).
 const maxControlSocketPathLen = 104 - 1 - 17
 
-// controlSocketPath returns the ControlMaster socket path for a container.
-// It stays within macOS's 104-byte Unix domain socket path limit, hashing the
-// container name within os.TempDir() before falling back to /tmp.
+// maxControlSocketDirLen leaves room for "/" plus the hashed socket filename
+// ("md-<16hex>.sock", 24 bytes) inside maxControlSocketPathLen.
+const maxControlSocketDirLen = maxControlSocketPathLen - 1 - 24
+
+// controlSocketPath returns the ControlMaster socket path for a container
+// inside a 0700 per-user directory, staying within macOS's 104-byte Unix
+// domain socket path limit.
 func controlSocketPath(containerName string) string {
-	dir := os.TempDir()
+	dir := controlSocketDir()
 	name := "md-" + containerName + ".sock"
 	// Use forward slashes: SSH expects POSIX paths for ControlPath.
 	if p := filepath.ToSlash(filepath.Join(dir, name)); len(p) <= maxControlSocketPathLen {
@@ -91,10 +95,7 @@ func controlSocketPath(containerName string) string {
 	}
 	sum := sha256.Sum256([]byte(containerName))
 	shortName := "md-" + hex.EncodeToString(sum[:8]) + ".sock"
-	if p := filepath.ToSlash(filepath.Join(dir, shortName)); len(p) <= maxControlSocketPathLen {
-		return p
-	}
-	return "/tmp/" + shortName
+	return filepath.ToSlash(filepath.Join(dir, shortName))
 }
 
 // writeSSHConfig writes the SSH config file for a container.
@@ -130,11 +131,15 @@ func writeSSHConfig(configDir, containerName string, port int32, identityFile, k
 			"  RekeyLimit 16G\n",
 		containerName, port, filepath.ToSlash(identityFile), filepath.ToSlash(knownHostsFile))
 	if controlMaster {
+		sock := controlSocketPath(containerName)
+		if err := ensureControlSocketDir(filepath.Dir(sock)); err != nil {
+			return fmt.Errorf("preparing SSH control socket directory: %w", err)
+		}
 		content += fmt.Sprintf(
 			"  ControlMaster auto\n"+
 				"  ControlPath %s\n"+
 				"  ControlPersist 5s\n",
-			controlSocketPath(containerName))
+			sock)
 	}
 	return os.WriteFile(confPath, []byte(content), 0o600)
 }
@@ -192,6 +197,17 @@ func removeSSHConfig(ctx context.Context, client *Client, configDir, containerNa
 // the socket file. Safe to call even when ControlMaster is not in use.
 func cleanupControlSocket(ctx context.Context, client *Client, containerName string) error {
 	sock := controlSocketPath(containerName)
+	dir := filepath.Dir(sock)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if err := validateControlSocketDir(dir, info); err != nil {
+		return err
+	}
 	if _, err := os.Stat(sock); err != nil {
 		if os.IsNotExist(err) {
 			return nil
