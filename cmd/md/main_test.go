@@ -28,16 +28,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/maruel/genai"
 
 	"github.com/caic-xyz/md"
 	"github.com/caic-xyz/md/containers"
 	"github.com/caic-xyz/md/git"
+	"github.com/caic-xyz/md/internal/testlog"
 )
-
-var testLogStart = time.Now()
 
 const (
 	fakeDiffRuntimeEnv     = "MD_TEST_FAKE_DIFF_RUNTIME"
@@ -255,31 +253,6 @@ func runFakePruneRuntime(args []string) int {
 	return 0
 }
 
-func testLogger(t testing.TB) *slog.Logger {
-	return slog.New(slog.NewTextHandler(testLogWriter{t: t}, testLoggerOptions()))
-}
-
-func testLoggerOptions() *slog.HandlerOptions {
-	return &slog.HandlerOptions{
-		Level: slog.LevelDebug,
-		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			if a.Key == slog.TimeKey {
-				return slog.Int64("ms", time.Since(testLogStart).Milliseconds())
-			}
-			return a
-		},
-	}
-}
-
-type testLogWriter struct {
-	t testing.TB
-}
-
-func (w testLogWriter) Write(p []byte) (int, error) {
-	w.t.Log(strings.TrimSuffix(string(p), "\n"))
-	return len(p), nil
-}
-
 func TestContainerFlags(t *testing.T) {
 	t.Parallel()
 	t.Run("git object copy threshold", func(t *testing.T) {
@@ -327,7 +300,7 @@ func TestContainerFlags(t *testing.T) {
 
 func TestNewRunContainer(t *testing.T) {
 	t.Parallel()
-	logger := testLogger(t)
+	logger := testlog.New(t)
 	client := &md.Client{Logger: logger}
 	source := &md.Container{
 		Client: client,
@@ -508,7 +481,7 @@ func TestEnsureStartBranches(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			dir := t.TempDir()
-			g := &git.Checkout{Root: dir, Logger: testLogger(t)}
+			g := &git.Checkout{Root: dir, Logger: testlog.New(t)}
 			readGit := func(args ...string) string {
 				out, err := g.RunGit(ctx, args...)
 				if err != nil {
@@ -565,7 +538,7 @@ func TestEnsureStartBranches(t *testing.T) {
 				r.DefaultRemote = "upstream"
 				r.DefaultBranch = "main"
 			}
-			err := ensureStartBranches(ctx, testLogger(t), []md.Repo{r})
+			err := ensureStartBranches(ctx, testlog.New(t), []md.Repo{r})
 			if strings.HasPrefix(name, "missing_upstream") {
 				if err == nil {
 					t.Fatal("expected missing upstream error")
@@ -741,7 +714,7 @@ func TestUpdateUnmappedBranches(t *testing.T) {
 	runMainTestGit(t, root, "init", "-q", "--initial-branch=main")
 	runMainTestGit(t, root, "config", "user.name", "Test")
 	runMainTestGit(t, root, "config", "user.email", "test@test")
-	g := &git.Checkout{Root: root, Logger: testLogger(t)}
+	g := &git.Checkout{Root: root, Logger: testlog.New(t)}
 	commit := func(msg string) string {
 		runMainTestGit(t, root, "commit", "-q", "--allow-empty", "-m", msg)
 		out, err := g.RunGit(t.Context(), "rev-parse", "HEAD")
@@ -886,7 +859,7 @@ func setupCmdDiffContainer(t *testing.T, repoCount int) (ct *md.Container, logPa
 		t.Fatal(err)
 	}
 
-	logger := testLogger(t)
+	logger := testlog.New(t)
 	dockerName := "docker"
 	if runtime.GOOS == "windows" {
 		dockerName += ".exe"
@@ -1361,7 +1334,7 @@ func TestNewProvider(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	p, err := newProvider(t.Context(), testLogger(t), "openaicompatible", "test-model", server.URL, apiKey)
+	p, err := newProvider(t.Context(), testlog.New(t), "openaicompatible", "test-model", server.URL, apiKey)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -21,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/caic-xyz/md/internal/testlog"
 )
 
 const fakeBaseRunEnv = "MD_TEST_FAKE_BASE_RUN"
@@ -131,9 +133,9 @@ func TestRuntime(t *testing.T) {
 				t.Parallel()
 				makeRuntime := func(env []string) Runtime {
 					if tc.name == "podman" {
-						return newPodman(exe, slog.Default(), env)
+						return newPodman(exe, testlog.New(t), env)
 					}
-					return newDocker(exe, slog.Default(), env)
+					return newDocker(exe, testlog.New(t), env)
 				}
 				t.Run("valid", func(t *testing.T) {
 					t.Parallel()
@@ -198,9 +200,9 @@ func TestBase(t *testing.T) {
 				runtimeExe := namedTestExecutable(t, exe, runtime)
 				newRuntime := func(env []string) Runtime {
 					if runtime == "docker" {
-						return newDocker(runtimeExe, slog.Default(), env)
+						return newDocker(runtimeExe, testlog.New(t), env)
 					}
-					return newPodman(runtimeExe, slog.Default(), env)
+					return newPodman(runtimeExe, testlog.New(t), env)
 				}
 				run := func(t *testing.T, stats, inspect string, extra ...string) (map[string]*Stats, error) {
 					env := make([]string, 0, 6+len(extra))
@@ -394,9 +396,9 @@ func TestBase(t *testing.T) {
 			var r Runtime
 			env := []string{"MD_TEST_STATS_JSON=" + strings.Join(lines, "\n")}
 			if runtime == "podman" {
-				r = newPodman(exe, slog.Default(), env)
+				r = newPodman(exe, testlog.New(t), env)
 			} else {
-				r = newDocker(exe, slog.Default(), env)
+				r = newDocker(exe, testlog.New(t), env)
 			}
 			seq, err := r.WatchStats(t.Context(), []string{"task", "other"})
 			if err != nil {
@@ -467,7 +469,7 @@ func TestBase(t *testing.T) {
 			t.Fatalf("Run log did not redact sensitive arguments: %s", log.String())
 		}
 
-		runtime = newDocker(executable, slog.Default(), []string{fakeBaseRunEnv + "=error"})
+		runtime = newDocker(executable, testlog.New(t), []string{fakeBaseRunEnv + "=error"})
 		_, err = runtime.Run(t.Context(), "")
 		if err == nil || !strings.Contains(err.Error(), "exit status 23") || !strings.Contains(err.Error(), "runtime unavailable") {
 			t.Fatalf("Run error = %v, want exit status and trimmed stderr", err)
@@ -476,7 +478,7 @@ func TestBase(t *testing.T) {
 			t.Fatalf("Run error = %v, want wrapped exit status 23", err)
 		}
 
-		runtime = newDocker(executable, slog.Default(), []string{fakeBaseRunEnv + "=echo-error"})
+		runtime = newDocker(executable, testlog.New(t), []string{fakeBaseRunEnv + "=echo-error"})
 		_, err = runtime.Run(t.Context(), "", "--password", "runtime-secret", "--env", "API_TOKEN=assignment-secret")
 		if err == nil || strings.Contains(err.Error(), "runtime-secret") || strings.Contains(err.Error(), "assignment-secret") || !strings.Contains(err.Error(), "<redacted>") {
 			t.Fatalf("Run error leaked sensitive arguments: %v", err)
@@ -515,9 +517,9 @@ func TestInfo(t *testing.T) {
 			var r Runtime
 			switch tc.runtime {
 			case "docker":
-				r = newDocker(exe, slog.Default(), env)
+				r = newDocker(exe, testlog.New(t), env)
 			case "podman":
-				r = newPodman(exe, slog.Default(), env)
+				r = newPodman(exe, testlog.New(t), env)
 			}
 			got, err := r.Info(t.Context())
 			if tc.err != "" {
@@ -609,7 +611,7 @@ func TestDiscover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		logger := slog.New(slog.DiscardHandler)
+		logger := testlog.New(t)
 		t.Run("nil_logger", func(t *testing.T) {
 			t.Parallel()
 			if got, err := Discover(t.Context(), nil, DiscoverOptions{}); err == nil || len(got) != 0 {

@@ -33,6 +33,7 @@ import (
 
 	"github.com/caic-xyz/md/containers"
 	"github.com/caic-xyz/md/git"
+	"github.com/caic-xyz/md/internal/testlog"
 )
 
 type cpuLimitRuntime struct {
@@ -585,7 +586,7 @@ func setupPullTest(t *testing.T) (ct *Container, hostDir, containerDir string) {
 	runTestGit(t, ctx, containerDir, "commit", "-q", "-am", "container v1")
 	runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
 
-	logger := testLogger(t)
+	logger := testlog.New(t)
 	ct = &Container{
 		Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger), env: []string{fakeSSHEnv + "=1"}},
 		Logger: logger,
@@ -633,7 +634,7 @@ func setupMultiBranchPullTest(t *testing.T) (ct *Container, hostDir, containerDi
 	runTestGit(t, ctx, containerDir, "config", "user.email", "test@test")
 	runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
 
-	logger := testLogger(t)
+	logger := testlog.New(t)
 	ct = &Container{
 		Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger), env: []string{fakeSSHEnv + "=1"}},
 		Logger: logger,
@@ -1400,7 +1401,7 @@ func TestPlanFork(t *testing.T) {
 			{GitRoot: "/src/a", DestPrimary: "a0"}, // SourceBranches omitted: allowed for a source repo.
 			{GitRoot: yDir, SourceBranches: []string{"main", "topic"}, ContainerPath: "/home/user/src/nested/y", DestPrimary: "y0"},
 		}
-		plan, err := planFork(ctx, testLogger(t), "", source, spec)
+		plan, err := planFork(ctx, testlog.New(t), "", source, spec)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1423,7 +1424,7 @@ func TestPlanFork(t *testing.T) {
 			t.Errorf("extra x remotes = %v, want %v", plan.extraRepos[0].Remotes, want)
 		}
 		destinations := []Repo{{Branches: []string{"x0"}}, {Branches: []string{"y0", "topic"}}}
-		preflight, err := preflightForkRepos(ctx, testLogger(t), nil, plan.extraRepos, destinations)
+		preflight, err := preflightForkRepos(ctx, testlog.New(t), nil, plan.extraRepos, destinations)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1473,7 +1474,7 @@ func TestPlanFork(t *testing.T) {
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if _, err := planFork(t.Context(), testLogger(t), "", source, tc.spec); err == nil {
+			if _, err := planFork(t.Context(), testlog.New(t), "", source, tc.spec); err == nil {
 				t.Fatal("planFork error = nil, want error")
 			}
 		})
@@ -1497,7 +1498,7 @@ func TestPlanFork(t *testing.T) {
 			{GitRoot: "/src/b", DestPrimary: "b0"},
 			{GitRoot: dir, SourceBranches: []string{"main", "topic"}, DestPrimary: "topic"},
 		}
-		if _, err := planFork(ctx, testLogger(t), "", source, spec); err == nil {
+		if _, err := planFork(ctx, testlog.New(t), "", source, spec); err == nil {
 			t.Fatal("planFork error = nil, want error")
 		}
 	})
@@ -1670,7 +1671,7 @@ func TestContainer(t *testing.T) {
 			home := t.TempDir()
 			sshLogPath := filepath.Join(t.TempDir(), "ssh.log")
 			srcDir := t.TempDir()
-			logger := testLogger(t)
+			logger := testlog.New(t)
 			ct := &Container{
 				Client: &Client{
 					Home:          home,
@@ -1726,7 +1727,7 @@ func TestContainer(t *testing.T) {
 		config := filepath.Join(t.TempDir(), "gitconfig")
 		writeTestFile(t, config, "[user]\n\tname = Global User\n\temail = global@example.com\n")
 
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		ct := &Container{
 			Client: &Client{
 				Home:          home,
@@ -1773,7 +1774,7 @@ func TestContainer(t *testing.T) {
 		runTestGit(t, ctx, hostDir, "config", "core.hooksPath", "scripts/hooks")
 		runTestGit(t, ctx, containerDir, "init", "-q")
 
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		ct := &Container{
 			Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger), env: []string{fakeSSHEnv + "=1"}},
 			Logger: logger,
@@ -1817,7 +1818,7 @@ func TestContainer(t *testing.T) {
 		}
 		logPath := filepath.Join(t.TempDir(), "runtime.log")
 		env := []string{fakeRuntimeEnv + "=1", fakeRuntimeLogEnv + "=" + logPath}
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		ct := &Container{
 			Client: &Client{Logger: logger, Runtime: testRuntime(t, exe, logger, env), env: env},
 			Logger: logger,
@@ -1995,7 +1996,7 @@ func TestContainer(t *testing.T) {
 					DefaultBranch: "main",
 				}
 
-				_, _, err := repo.requiredMappedBranchUpstream(t.Context(), testLogger(t), "main")
+				_, _, err := repo.requiredMappedBranchUpstream(t.Context(), testlog.New(t), "main")
 				if err == nil || !strings.Contains(err.Error(), test.wantProblem) || !strings.Contains(err.Error(), "choose a remote branch") {
 					t.Fatalf("requiredMappedBranchUpstream error = %v, want %q and explicit choice", err, test.wantProblem)
 				}
@@ -2132,7 +2133,7 @@ func TestContainer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		env := []string{
 			fakeRuntimeEnv + "=1",
 			fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
@@ -2172,7 +2173,7 @@ func TestContainer(t *testing.T) {
 				t.Parallel()
 				home := t.TempDir()
 				writeTestSSHConfig(t, home)
-				logger := testLogger(t)
+				logger := testlog.New(t)
 				env := []string{
 					fakeRuntimeEnv + "=1",
 					fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
@@ -2202,7 +2203,7 @@ func TestContainer(t *testing.T) {
 		}
 		home := t.TempDir()
 		writeTestSSHConfig(t, home)
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		env := []string{
 			fakeRuntimeEnv + "=1",
 			fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
@@ -2233,7 +2234,7 @@ func TestContainer(t *testing.T) {
 		runTestGit(t, t.Context(), firstRepo, "remote", "add", "md-test", "/dev/null")
 		home := t.TempDir()
 		writeTestSSHConfig(t, home)
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		env := []string{
 			fakeRuntimeEnv + "=1",
 			fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
@@ -2257,7 +2258,7 @@ func TestContainer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		env := []string{
 			fakeRuntimeEnv + "=1",
 			fakeRuntimeErrorEnv + "=permission denied connecting to runtime socket",
@@ -2853,7 +2854,7 @@ func TestContainer(t *testing.T) {
 			t.Fatal(err)
 		}
 		var log bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(io.MultiWriter(&log, testLogWriter{t: t}), testLoggerOptions()))
+		logger := slog.New(slog.NewTextHandler(io.MultiWriter(&log, t.Output()), testlog.Options()))
 		env := []string{
 			fakeRuntimeEnv + "=1",
 			fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
@@ -2899,7 +2900,7 @@ func TestContainer(t *testing.T) {
 		t.Parallel()
 		gitDir := filepath.Join(t.TempDir(), "repo.git")
 		runTestGit(t, t.Context(), "", "init", "-q", "--bare", gitDir)
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		ct := &Container{
 			Client: &Client{
 				Logger: logger,
@@ -2943,7 +2944,7 @@ func TestContainer(t *testing.T) {
 
 		ct := &Container{
 			Client: testClient(t),
-			Logger: testLogger(t),
+			Logger: testlog.New(t),
 			Name:   "md-test",
 			Repos: []Repo{{
 				GitRoot:       hostDir,
@@ -2962,7 +2963,7 @@ func TestContainer(t *testing.T) {
 		missingRepo := filepath.Join(t.TempDir(), "missing-repository")
 		ct := &Container{
 			Client: testClient(t),
-			Logger: testLogger(t),
+			Logger: testlog.New(t),
 			Name:   "md-test",
 			Repos: []Repo{{
 				GitRoot:       missingRepo,
@@ -2990,7 +2991,7 @@ func TestContainer(t *testing.T) {
 		mappedHost := t.TempDir()
 		runTestGit(t, ctx, mappedHost, "init", "-q")
 		runTestGit(t, ctx, mappedHost, "remote", "add", "md-test", "user@md-test:/home/user/src/caic")
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		env := []string{
 			fakeSSHEnv + "=1",
 			fakeSSHSrcEnv + "=" + src,
@@ -3311,7 +3312,7 @@ func TestContainer(t *testing.T) {
 			ctx := t.Context()
 			client := testClient(t)
 			client.env = []string{fakeSSHEnv + "=1", "CDPATH=.", "GIT_ALLOW_PROTOCOL=file:ssh"}
-			ct := &Container{Client: client, Logger: testLogger(t), Name: "md-test"}
+			ct := &Container{Client: client, Logger: testlog.New(t), Name: "md-test"}
 			host, child, dst := canonicalTempDir(t), canonicalTempDir(t), canonicalTempDir(t)
 			leaf := canonicalTempDir(t)
 			for _, dir := range []string{host, child, leaf} {
@@ -3427,7 +3428,7 @@ func TestContainer(t *testing.T) {
 				runTestGit(t, ctx, "", "clone", "-q", "--no-local", host, dst)
 				client := testClient(t)
 				client.env = []string{fakeSSHEnv + "=1", "GIT_ALLOW_PROTOCOL=file:ssh"}
-				ct := &Container{Client: client, Logger: testLogger(t), Name: "md-test"}
+				ct := &Container{Client: client, Logger: testlog.New(t), Name: "md-test"}
 				var stderr bytes.Buffer
 
 				//nolint:paralleltest // Subsequent error subtest requires the repository populated by valid.
@@ -3649,7 +3650,7 @@ func TestContainer(t *testing.T) {
 		ctx := t.Context()
 		client := testClient(t)
 		client.env = []string{fakeSSHEnv + "=1", "CDPATH=.", "GIT_ALLOW_PROTOCOL=file:ssh"}
-		ct := &Container{Client: client, Logger: testLogger(t), Name: "md-test"}
+		ct := &Container{Client: client, Logger: testlog.New(t), Name: "md-test"}
 
 		origin, subOrigin := canonicalTempDir(t), canonicalTempDir(t)
 		host, subHost, dst := canonicalTempDir(t), canonicalTempDir(t), canonicalTempDir(t)
@@ -3752,7 +3753,7 @@ func TestContainer(t *testing.T) {
 		}
 		runTestGit(t, ctx, hostDir, "config", "core.hooksPath", hooksDir)
 
-		ct := &Container{Client: testClient(t), Logger: testLogger(t)}
+		ct := &Container{Client: testClient(t), Logger: testlog.New(t)}
 		if err := ct.pushRefspecs(ctx, hostDir, nil, remoteDir, []string{"main:main"}, false, io.Discard, io.Discard); err != nil {
 			t.Fatal(err)
 		}
@@ -3778,7 +3779,7 @@ func TestContainer(t *testing.T) {
 		runTestGit(t, ctx, "", "init", "-q", "--bare", containerDir)
 		runTestGit(t, ctx, hostDir, "checkout", "-q", "-b", "task", "--track", "origin/main")
 		runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
-		ct := &Container{Client: testClient(t), Logger: testLogger(t), Name: "md-test"}
+		ct := &Container{Client: testClient(t), Logger: testlog.New(t), Name: "md-test"}
 		r := &Repo{GitRoot: hostDir, Branches: []string{"task"}, Remotes: []string{"origin"}, TagRegexp: ".*", DefaultRemote: "origin", DefaultBranch: "main"}
 		for _, step := range []string{"initial", "new_shallow_root"} {
 			if step == "new_shallow_root" {
@@ -3835,7 +3836,7 @@ func TestContainer(t *testing.T) {
 
 			ct := &Container{
 				Client: testClient(t),
-				Logger: testLogger(t),
+				Logger: testlog.New(t),
 				Name:   remoteDir,
 				Repos: []Repo{{
 					GitRoot:       dir,
@@ -3898,7 +3899,7 @@ func TestContainer(t *testing.T) {
 			releaseTag := runTestGit(t, ctx, dir, "rev-parse", "refs/tags/release-1")
 
 			repo := Repo{GitRoot: dir, Branches: []string{"release"}, TagRegexp: "^release-"}
-			logger := testLogger(t)
+			logger := testlog.New(t)
 			if err := repo.ResolveDefaults(ctx, logger); err != nil {
 				t.Fatal(err)
 			}
@@ -3959,7 +3960,7 @@ func TestContainer(t *testing.T) {
 
 			ct := &Container{
 				Client: testClient(t),
-				Logger: testLogger(t),
+				Logger: testlog.New(t),
 				Name:   containerDir,
 				Repos:  []Repo{repo},
 			}
@@ -4045,7 +4046,7 @@ func TestContainer(t *testing.T) {
 
 			ct := &Container{
 				Client: testClient(t),
-				Logger: testLogger(t),
+				Logger: testlog.New(t),
 				Name:   remoteDir,
 				Repos: []Repo{{
 					GitRoot:       dir,
@@ -4089,7 +4090,7 @@ func TestContainer(t *testing.T) {
 
 			ct := &Container{
 				Client: testClient(t),
-				Logger: testLogger(t),
+				Logger: testlog.New(t),
 				Name:   remoteDir,
 				Repos: []Repo{{
 					GitRoot:       dir,
@@ -4130,7 +4131,7 @@ func TestContainer(t *testing.T) {
 
 			ct := &Container{
 				Client: testClient(t),
-				Logger: testLogger(t),
+				Logger: testlog.New(t),
 				Name:   remoteDir,
 				Repos: []Repo{{
 					GitRoot:       dir,
@@ -4168,7 +4169,7 @@ func TestContainer(t *testing.T) {
 
 		// Simulate a persisted Repo label from before Remotes was added.
 		repo := Repo{GitRoot: dir, Branches: []string{"main"}, DefaultRemote: "origin", DefaultBranch: "main"}
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		if err := repo.ResolveDefaults(ctx, logger); err != nil {
 			t.Fatal(err)
 		}
@@ -4746,8 +4747,8 @@ func TestContainer(t *testing.T) {
 			runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
 
 			ct := &Container{
-				Client: &Client{Home: home, Logger: testLogger(t), Runtime: testRunningRuntime(t, testLogger(t)), env: []string{fakeSSHEnv + "=1"}},
-				Logger: testLogger(t),
+				Client: &Client{Home: home, Logger: testlog.New(t), Runtime: testRunningRuntime(t, testlog.New(t)), env: []string{fakeSSHEnv + "=1"}},
+				Logger: testlog.New(t),
 				Name:   "md-test",
 				Repos: []Repo{{
 					GitRoot:       hostDir,
@@ -4799,11 +4800,11 @@ func TestContainer(t *testing.T) {
 			ct := &Container{
 				Client: &Client{
 					Home:    home,
-					Logger:  testLogger(t),
-					Runtime: testRunningRuntime(t, testLogger(t)),
+					Logger:  testlog.New(t),
+					Runtime: testRunningRuntime(t, testlog.New(t)),
 					env:     []string{fakeSSHEnv + "=1", fakeSSHLogEnv + "=" + sshLogPath},
 				},
-				Logger: testLogger(t),
+				Logger: testlog.New(t),
 				Name:   "md-test",
 				Repos: []Repo{{
 					GitRoot:       hostDir,
@@ -4910,7 +4911,7 @@ func TestContainer(t *testing.T) {
 			runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
 
 			var log bytes.Buffer
-			logger := slog.New(slog.NewTextHandler(io.MultiWriter(&log, testLogWriter{t: t}), testLoggerOptions()))
+			logger := slog.New(slog.NewTextHandler(io.MultiWriter(&log, t.Output()), testlog.Options()))
 			ct := &Container{
 				Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger), env: []string{fakeSSHEnv + "=1"}},
 				Logger: logger,
@@ -5028,8 +5029,8 @@ func TestContainer(t *testing.T) {
 			runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
 
 			ct := &Container{
-				Client: &Client{Home: home, Logger: testLogger(t), Runtime: testRunningRuntime(t, testLogger(t)), env: []string{fakeSSHEnv + "=1"}},
-				Logger: testLogger(t),
+				Client: &Client{Home: home, Logger: testlog.New(t), Runtime: testRunningRuntime(t, testlog.New(t)), env: []string{fakeSSHEnv + "=1"}},
+				Logger: testlog.New(t),
 				Name:   "md-test",
 				Repos: []Repo{{
 					GitRoot:       hostDir,
@@ -5158,7 +5159,7 @@ func TestContainer(t *testing.T) {
 					}
 					tip := runTestGit(t, ctx, containerDir, "rev-parse", "HEAD")
 					var log bytes.Buffer
-					ct.Logger = slog.New(slog.NewJSONHandler(&log, testLoggerOptions()))
+					ct.Logger = slog.New(slog.NewJSONHandler(&log, testlog.Options()))
 					backup, err := ct.Push(ctx, io.Discard, io.Discard, RepoTarget{})
 					if err != nil {
 						t.Fatal(err)
@@ -5328,7 +5329,7 @@ func TestContainer(t *testing.T) {
 			runTestGit(t, ctx, containerDir, "checkout", "-q", "main")
 			runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
 
-			logger := testLogger(t)
+			logger := testlog.New(t)
 			ct := &Container{
 				Client: &Client{Home: home, Logger: logger, Runtime: testRunningRuntime(t, logger), env: []string{fakeSSHEnv + "=1"}},
 				Logger: logger,
@@ -5396,7 +5397,7 @@ func TestContainer(t *testing.T) {
 					}
 
 					repo := &Repo{GitRoot: dir, DefaultRemote: "origin", DefaultBranch: "main"}
-					_, err := repo.createForkHostBranch(ctx, testLogger(t), "source-0", "fork/source", branchUpstreamSpec{remote: tt.wantRemote, branch: strings.TrimPrefix(tt.wantMergeRef, "refs/heads/"), pushRemote: tt.wantPushRemote})
+					_, err := repo.createForkHostBranch(ctx, testlog.New(t), "source-0", "fork/source", branchUpstreamSpec{remote: tt.wantRemote, branch: strings.TrimPrefix(tt.wantMergeRef, "refs/heads/"), pushRemote: tt.wantPushRemote})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -5409,12 +5410,12 @@ func TestContainer(t *testing.T) {
 					if got := runTestGit(t, ctx, dir, "config", "--get", "branch.source-0.merge"); got != tt.wantMergeRef {
 						t.Errorf("fork merge ref = %q, want %q", got, tt.wantMergeRef)
 					}
-					gotPushRemote, _ := (&git.Checkout{Root: dir, Logger: testLogger(t)}).RunGit(ctx, "config", "--get", "branch.source-0.pushRemote")
+					gotPushRemote, _ := (&git.Checkout{Root: dir, Logger: testlog.New(t)}).RunGit(ctx, "config", "--get", "branch.source-0.pushRemote")
 					if gotPushRemote != tt.wantPushRemote {
 						t.Errorf("fork push remote = %q, want %q", gotPushRemote, tt.wantPushRemote)
 					}
 					repo.Branches = []string{"source-0"}
-					if _, err := repo.containerSyncRefspecs(ctx, testLogger(t), nil); err != nil {
+					if _, err := repo.containerSyncRefspecs(ctx, testlog.New(t), nil); err != nil {
 						t.Fatalf("syncing fork host destination branch: %v", err)
 					}
 				})
@@ -5431,7 +5432,7 @@ func TestContainer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			logger := testLogger(t)
+			logger := testlog.New(t)
 			env := []string{
 				fakeRuntimeEnv + "=1",
 				fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
@@ -5453,7 +5454,7 @@ func TestContainer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			logger := testLogger(t)
+			logger := testlog.New(t)
 			env := []string{
 				fakeRuntimeEnv + "=1",
 				fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
@@ -5494,14 +5495,14 @@ func TestFork(t *testing.T) {
 		t.Run("deletes_new_branch", func(t *testing.T) {
 			t.Parallel()
 			repo, _, forkTip := newRepo(t)
-			change, err := repo.createForkHostBranch(t.Context(), testLogger(t), "forked", forkTip, branchUpstreamSpec{remote: "origin", branch: "main"})
+			change, err := repo.createForkHostBranch(t.Context(), testlog.New(t), "forked", forkTip, branchUpstreamSpec{remote: "origin", branch: "main"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := change.rollback(t.Context(), testLogger(t)); err != nil {
+			if err := change.rollback(t.Context(), testlog.New(t)); err != nil {
 				t.Fatal(err)
 			}
-			g := &git.Checkout{Root: repo.GitRoot, Logger: testLogger(t)}
+			g := &git.Checkout{Root: repo.GitRoot, Logger: testlog.New(t)}
 			exists, err := g.RefExists(t.Context(), "refs/heads/forked")
 			if err != nil {
 				t.Fatal(err)
@@ -5522,15 +5523,15 @@ func TestFork(t *testing.T) {
 			runTestGit(t, t.Context(), repo.GitRoot, "config", "branch.forked.merge", "refs/heads/old-main")
 			runTestGit(t, t.Context(), repo.GitRoot, "config", "branch.forked.pushRemote", "old-push")
 
-			change, err := repo.createForkHostBranch(t.Context(), testLogger(t), "forked", forkTip, branchUpstreamSpec{remote: "origin", branch: "main"})
+			change, err := repo.createForkHostBranch(t.Context(), testlog.New(t), "forked", forkTip, branchUpstreamSpec{remote: "origin", branch: "main"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			g := &git.Checkout{Root: repo.GitRoot, Logger: testLogger(t)}
+			g := &git.Checkout{Root: repo.GitRoot, Logger: testlog.New(t)}
 			if pushRemote, err := optionalGitConfig(t.Context(), g, "branch.forked.pushRemote"); err != nil || pushRemote != "" {
 				t.Fatalf("fork branch push remote = %q, %v; want stale value cleared", pushRemote, err)
 			}
-			if err := change.rollback(t.Context(), testLogger(t)); err != nil {
+			if err := change.rollback(t.Context(), testlog.New(t)); err != nil {
 				t.Fatal(err)
 			}
 			if got := runTestGit(t, t.Context(), repo.GitRoot, "rev-parse", "forked"); got != base {
@@ -5553,7 +5554,7 @@ func TestFork(t *testing.T) {
 		t.Run("preserves_concurrently_moved_branch", func(t *testing.T) {
 			t.Parallel()
 			repo, _, forkTip := newRepo(t)
-			change, err := repo.createForkHostBranch(t.Context(), testLogger(t), "forked", forkTip, branchUpstreamSpec{remote: "origin", branch: "main"})
+			change, err := repo.createForkHostBranch(t.Context(), testlog.New(t), "forked", forkTip, branchUpstreamSpec{remote: "origin", branch: "main"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -5561,7 +5562,7 @@ func TestFork(t *testing.T) {
 			concurrentTip := runTestGit(t, t.Context(), repo.GitRoot, "rev-parse", "HEAD")
 			runTestGit(t, t.Context(), repo.GitRoot, "branch", "-f", "forked", concurrentTip)
 
-			err = change.rollback(t.Context(), testLogger(t))
+			err = change.rollback(t.Context(), testlog.New(t))
 			if err == nil || !strings.Contains(err.Error(), "changed after fork wrote it") {
 				t.Fatalf("rollback error = %v, want concurrent-change error", err)
 			}
@@ -5573,13 +5574,13 @@ func TestFork(t *testing.T) {
 		t.Run("preserves_concurrently_changed_config", func(t *testing.T) {
 			t.Parallel()
 			repo, _, forkTip := newRepo(t)
-			change, err := repo.createForkHostBranch(t.Context(), testLogger(t), "forked", forkTip, branchUpstreamSpec{remote: "origin", branch: "main"})
+			change, err := repo.createForkHostBranch(t.Context(), testlog.New(t), "forked", forkTip, branchUpstreamSpec{remote: "origin", branch: "main"})
 			if err != nil {
 				t.Fatal(err)
 			}
 			runTestGit(t, t.Context(), repo.GitRoot, "config", "branch.forked.remote", "concurrent-origin")
 
-			err = change.rollback(t.Context(), testLogger(t))
+			err = change.rollback(t.Context(), testlog.New(t))
 			if err == nil || !strings.Contains(err.Error(), "configuration changed after fork wrote it") {
 				t.Fatalf("rollback error = %v, want concurrent-config error", err)
 			}
@@ -5603,7 +5604,7 @@ func TestFork(t *testing.T) {
 		tip := runTestGit(t, ctx, dir, "rev-parse", "HEAD")
 		const forkName = "md-repo-forked"
 		runTestGit(t, ctx, dir, "remote", "add", forkName, "/dev/null")
-		change, err := (&Repo{GitRoot: dir}).createForkHostBranch(ctx, testLogger(t), "forked", tip, branchUpstreamSpec{remote: "origin", branch: "main"})
+		change, err := (&Repo{GitRoot: dir}).createForkHostBranch(ctx, testlog.New(t), "forked", tip, branchUpstreamSpec{remote: "origin", branch: "main"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5628,7 +5629,7 @@ func TestFork(t *testing.T) {
 			fakeRuntimeLogEnv + "=" + logPath,
 			fakeRuntimeStateEnv + "=running",
 		}
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		client := &Client{Home: home, Logger: logger, Runtime: testRuntime(t, executable, logger, env), env: env}
 		source := &Container{Client: client, Logger: logger, Name: "md-source"}
 		fork := &Container{
@@ -5699,7 +5700,7 @@ func TestFork(t *testing.T) {
 		}
 		logPath := filepath.Join(t.TempDir(), "runtime.log")
 		env := []string{fakeRuntimeEnv + "=1", fakeRuntimeLogEnv + "=" + logPath}
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		ct := &Container{
 			Client: &Client{Home: home, Logger: logger, Runtime: testRuntime(t, exe, logger, env), env: env},
 			Logger: logger,
@@ -5743,7 +5744,7 @@ func TestFork(t *testing.T) {
 		}
 		logPath := filepath.Join(t.TempDir(), "runtime.log")
 		env := []string{fakeRuntimeEnv + "=1", fakeRuntimeLogEnv + "=" + logPath}
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		ct := &Container{
 			Client: &Client{Home: home, Logger: logger, Runtime: testRuntime(t, exe, logger, env), env: env},
 			Logger: logger,
@@ -6035,7 +6036,7 @@ func TestFork(t *testing.T) {
 					t.Fatal(err)
 				}
 				logPath := filepath.Join(t.TempDir(), "runtime.log")
-				logger := testLogger(t)
+				logger := testlog.New(t)
 				env := []string{
 					fakeRuntimeEnv + "=1",
 					fakeRuntimeLogEnv + "=" + logPath,
@@ -6132,7 +6133,7 @@ func TestUnmarshalContainer(t *testing.T) {
 		}
 		reposB64 := base64.StdEncoding.EncodeToString(reposData)
 		raw := `{"Names":"md-repo-main","State":"running","CreatedAt":"2025-06-15 10:30:00 +0000 UTC","Labels":"md.repos=` + reposB64 + `"}`
-		ct, err := unmarshalContainer(t.Context(), &Client{Logger: testLogger(t)}, []byte(raw))
+		ct, err := unmarshalContainer(t.Context(), &Client{Logger: testlog.New(t)}, []byte(raw))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -6381,7 +6382,7 @@ func TestFillFromInspect(t *testing.T) {
 	}
 	legacyReposB64 := base64.StdEncoding.EncodeToString(legacyReposData)
 	legacyInspect := `[{"Name":"/md-legacy","State":{"Status":"running"},"Created":"2025-06-15T10:30:00Z","Config":{"Labels":{"md.repos":"` + legacyReposB64 + `"}}}]`
-	ctLegacy := &Container{Client: &Client{Logger: testLogger(t)}, Logger: testLogger(t)}
+	ctLegacy := &Container{Client: &Client{Logger: testlog.New(t)}, Logger: testlog.New(t)}
 	if err := ctLegacy.fillFromInspect(t.Context(), []byte(legacyInspect)); err != nil {
 		t.Fatalf("legacy inspect: %v", err)
 	}
@@ -6544,7 +6545,7 @@ func TestRepo(t *testing.T) {
 				runTestGit(t, ctx, dir, "push", "-q", "-u", "upstream", branch)
 
 				repo := Repo{GitRoot: dir, Branches: []string{branch}}
-				if err := repo.ResolveDefaults(ctx, testLogger(t)); err != nil {
+				if err := repo.ResolveDefaults(ctx, testlog.New(t)); err != nil {
 					t.Fatal(err)
 				}
 				if repo.DefaultRemote != "upstream" || repo.DefaultBranch != branch {
@@ -6570,7 +6571,7 @@ func TestRepo(t *testing.T) {
 			runTestGit(t, ctx, dir, "config", "branch.master.merge", "refs/heads/master")
 
 			repo := Repo{GitRoot: dir, Branches: []string{"main"}}
-			if err := repo.ResolveDefaults(ctx, testLogger(t)); err != nil {
+			if err := repo.ResolveDefaults(ctx, testlog.New(t)); err != nil {
 				t.Fatal(err)
 			}
 			if repo.DefaultRemote != "upstream" {
@@ -6591,7 +6592,7 @@ func TestRepo(t *testing.T) {
 			runTestGit(t, ctx, dir, "config", "branch.main.merge", "refs/heads/main")
 
 			repo := Repo{GitRoot: dir, Branches: []string{"main"}, DefaultRemote: "origin"}
-			if err := repo.ResolveDefaults(ctx, testLogger(t)); err != nil {
+			if err := repo.ResolveDefaults(ctx, testlog.New(t)); err != nil {
 				t.Fatal(err)
 			}
 			if repo.DefaultRemote != "origin" || repo.DefaultBranch != "main" {
@@ -6612,7 +6613,7 @@ func TestRepo(t *testing.T) {
 			runTestGit(t, ctx, dir, "config", "branch.main.merge", "refs/heads/main")
 
 			repo := Repo{GitRoot: dir, Branches: []string{"main"}, Remotes: []string{"origin"}}
-			if err := repo.ResolveDefaults(ctx, testLogger(t)); err != nil {
+			if err := repo.ResolveDefaults(ctx, testlog.New(t)); err != nil {
 				t.Fatal(err)
 			}
 			if repo.DefaultRemote != "origin" {
@@ -6641,7 +6642,7 @@ func TestRepo(t *testing.T) {
 				Branches:      []string{"main", "master"},
 				ContainerPath: cp,
 			}
-			if err := repo.ResolveDefaults(ctx, testLogger(t)); err != nil {
+			if err := repo.ResolveDefaults(ctx, testlog.New(t)); err != nil {
 				t.Fatal(err)
 			}
 			if repo.DefaultRemote != "origin" {
@@ -6651,7 +6652,7 @@ func TestRepo(t *testing.T) {
 				t.Fatalf("remotes = %v, want %v", repo.Remotes, want)
 			}
 			wantCommand := shellQuoteArgs([]string{"git", "-C", dir, "branch", "--set-upstream-to=origin/main", "master"})
-			if _, err := repo.resolveContainerBranchBase(ctx, testLogger(t), "master"); err == nil || !strings.Contains(err.Error(), wantCommand) {
+			if _, err := repo.resolveContainerBranchBase(ctx, testlog.New(t), "master"); err == nil || !strings.Contains(err.Error(), wantCommand) {
 				t.Fatalf("resolveContainerBranchBase error = %v, want upstream repair command", err)
 			}
 		})
@@ -6671,7 +6672,7 @@ func TestRepo(t *testing.T) {
 			runTestGit(t, ctx, dir, "config", "branch.main.merge", "refs/heads/release")
 
 			repo := Repo{GitRoot: dir, Branches: []string{"main"}}
-			if err := repo.ResolveDefaults(ctx, testLogger(t)); err != nil {
+			if err := repo.ResolveDefaults(ctx, testlog.New(t)); err != nil {
 				t.Fatal(err)
 			}
 			if repo.DefaultRemote != "upstream" || repo.DefaultBranch != "trunk" {
@@ -6697,7 +6698,7 @@ func TestRepo(t *testing.T) {
 		runTestGit(t, ctx, dir, "remote", "add", "md-task-a", "user@md-task-a:"+cp)
 		runTestGit(t, ctx, dir, "remote", "add", "md-task-b", "user@md-task-b:"+cp)
 
-		logger := testLogger(t)
+		logger := testlog.New(t)
 		ct := &Container{
 			Logger: logger,
 			Name:   "md-task-a",
@@ -6728,7 +6729,7 @@ func TestRepo(t *testing.T) {
 			DefaultRemote: "upstream",
 			DefaultBranch: "main",
 		}
-		ct := &Container{Logger: testLogger(t), Name: "md-task", Repos: []Repo{repo}}
+		ct := &Container{Logger: testlog.New(t), Name: "md-task", Repos: []Repo{repo}}
 		ct.migrateRepoRemotes(ctx)
 		if want := []string{"backup", "upstream"}; !slices.Equal(ct.Repos[0].Remotes, want) {
 			t.Fatalf("migrated remotes = %v, want %v", ct.Repos[0].Remotes, want)
@@ -6861,7 +6862,7 @@ func TestRepo(t *testing.T) {
 				runTestGit(t, t.Context(), dir, "init", "-q")
 				runTestGit(t, t.Context(), dir, "config", "core.hooksPath", tt.hooksPath)
 
-				got, err := (&Repo{GitRoot: dir}).containerHooksPath(t.Context(), testLogger(t))
+				got, err := (&Repo{GitRoot: dir}).containerHooksPath(t.Context(), testlog.New(t))
 				if err != nil {
 					t.Fatal(err)
 				}
