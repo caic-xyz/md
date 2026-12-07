@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -22,7 +23,7 @@ func ExampleContainer() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	client, err := md.New(ctx, nil, nil, os.Stdout)
+	client, err := md.New(ctx, slog.Default(), nil, os.Stdout)
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		return

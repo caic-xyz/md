@@ -154,8 +154,11 @@ type DiscoverOptions struct {
 // Buildx and enabled BuildKit. [RuntimeAuto] skips Docker with a warning when
 // Podman is available and returns the Docker error otherwise. An explicit
 // selection returns an error if its executable or prerequisites are missing.
-// A nil logger uses [slog.Default].
+// logger must be non-nil.
 func Discover(ctx context.Context, logger *slog.Logger, opts DiscoverOptions) ([]Runtime, error) {
+	if logger == nil {
+		return nil, errors.New("logger is required")
+	}
 	name := opts.Name
 	names := []RuntimeName{RuntimeDocker, RuntimePodman}
 	if name != RuntimeAuto {
@@ -166,9 +169,6 @@ func Discover(ctx context.Context, logger *slog.Logger, opts DiscoverOptions) ([
 	}
 	if opts.Executable != "" && name == RuntimeAuto {
 		return nil, errors.New("a runtime executable requires an explicit runtime name")
-	}
-	if logger == nil {
-		logger = slog.Default()
 	}
 
 	var runtimes []Runtime

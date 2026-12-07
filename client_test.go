@@ -257,6 +257,12 @@ func TestNew(t *testing.T) {
 		}
 	})
 	t.Run("error", func(t *testing.T) {
+		//nolint:paralleltest // Parent calls t.Setenv.
+		t.Run("nil_logger", func(t *testing.T) {
+			if _, err := New(t.Context(), nil, nil, io.Discard); err == nil {
+				t.Fatal("expected error for nil logger")
+			}
+		})
 		t.Run("canceled_discovery", func(t *testing.T) {
 			t.Setenv("DOCKER_BUILDKIT", "")
 			ctx, cancel := context.WithCancel(t.Context())

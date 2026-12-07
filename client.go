@@ -125,8 +125,8 @@ const specializedBuildContextPrefix = "rsc/specialized"
 // New creates a Client with global MD tool config and initialises SSH
 // infrastructure (keys, authorized_keys, config.d include).
 //
-// When logger is nil, [slog.Default]() is used. When rt is nil, New discovers
-// Docker or Podman using ctx.
+// logger must be non-nil. When rt is nil, New discovers Docker or Podman using
+// ctx.
 func New(ctx context.Context, logger *slog.Logger, rt containers.Runtime, stdout io.Writer) (*Client, error) {
 	return newClient(ctx, "", logger, rt, stdout)
 }
@@ -136,6 +136,9 @@ func New(ctx context.Context, logger *slog.Logger, rt containers.Runtime, stdout
 // When home is explicit, all paths derive from it unconditionally. When runtime
 // is nil, Docker or Podman is auto-detected.
 func newClient(ctx context.Context, home string, logger *slog.Logger, rt containers.Runtime, stdout io.Writer) (*Client, error) {
+	if logger == nil {
+		return nil, errors.New("logger is required")
+	}
 	fromEnv := home == ""
 	if fromEnv {
 		var err error
@@ -151,9 +154,6 @@ func newClient(ctx context.Context, home string, logger *slog.Logger, rt contain
 		xdgConfigHome = envOr("XDG_CONFIG_HOME", xdgConfigHome)
 		xdgDataHome = envOr("XDG_DATA_HOME", xdgDataHome)
 		xdgStateHome = envOr("XDG_STATE_HOME", xdgStateHome)
-	}
-	if logger == nil {
-		logger = slog.Default()
 	}
 	if rt == nil {
 		runtimes, err := containers.Discover(ctx, logger, containers.DiscoverOptions{})

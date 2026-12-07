@@ -609,6 +609,13 @@ func TestDiscover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		logger := slog.New(slog.DiscardHandler)
+		t.Run("nil_logger", func(t *testing.T) {
+			t.Parallel()
+			if got, err := Discover(t.Context(), nil, DiscoverOptions{}); err == nil || len(got) != 0 {
+				t.Fatalf("Discover(nil logger) = %v, %v; want error", got, err)
+			}
+		})
 		for _, tc := range []struct {
 			opts DiscoverOptions
 			want string
@@ -620,7 +627,7 @@ func TestDiscover(t *testing.T) {
 				Name: RuntimeDocker, Executable: namedTestExecutable(t, exe, "docker"), Env: []string{"DOCKER_BUILDKIT=0"},
 			}, "unset DOCKER_BUILDKIT"},
 		} {
-			got, err := Discover(t.Context(), nil, tc.opts)
+			got, err := Discover(t.Context(), logger, tc.opts)
 			if err == nil || !strings.Contains(err.Error(), tc.want) || len(got) != 0 {
 				t.Errorf("Discover(%+v) = %v, %v; want %q and no runtimes", tc.opts, got, err, tc.want)
 			}

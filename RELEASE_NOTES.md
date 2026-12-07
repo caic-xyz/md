@@ -37,3 +37,4 @@
   at container start. Containers created by an earlier md keep the old behavior; recreate them to get the fix.
 - The container's `~/src/AGENTS.md` asks the agent to commit its work in repositories it clones under `~/src`, and no
   longer asks it to list them in its final reply.
+- Library: `md.New` and `containers.Discover` now return an error when `logger` is `nil` instead of falling back to `slog.Default()`. Pass an explicit `*slog.Logger` (such as `slog.New(slog.DiscardHandler)` or `slog.Default()`).
