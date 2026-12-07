@@ -80,6 +80,28 @@ this case:
   `mount_setattr: Invalid argument`. Rootless podman/crun will not build the
   required namespace.
 
+## The other cost: keep-id copies every new image once
+
+The first keep-id container of an image takes minutes on a large image: about
+160 s for an md-user fork snapshot on CI. Rootless Podman on native overlay
+cannot use idmapped mounts, because the kernel requires `CAP_SYS_ADMIN` over the
+store's filesystem (`can_idmap_mount`, Linux `fs/namespace.c`), so its overlay
+driver reports `Supports shifting: false`. The keep-id map never equals an
+image's own map, so containers/storage creates a layer over the image and
+chowns the whole merged tree into the mapping (`imageTopLayerForMapping` in
+`store.go`, `UpdateLayerIDMap` in `layers.go`). The copy costs about the image's
+size on disk, and later containers of the same image and mapping reuse it.
+
+`commit` and `build` store unmapped layers, so a fork snapshot is a new image
+and pays the copy again: its `commit` takes under a second with native overlay
+diff, but starting the fork does not. `md start` pays it once per new
+specialized image. fuse-overlayfs supports shifting, so it avoids the copy, but
+it loses native diff, which makes every `commit` walk the whole image.
+
+Overlayfs accepts idmapped mounts from Linux 7.3 (`FS_ALLOW_IDMAP` in
+`fs/overlayfs/super.c`). Podman could then idmap the container's rootfs instead
+of copying it, but no Podman release does so.
+
 ## What md does
 
 - Map the rootless Podman host user to the image's fixed UID/GID 1000 with

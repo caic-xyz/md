@@ -61,3 +61,6 @@
   - Rootless Podman uses native diff when it mounts overlay itself, which needs Linux 5.13 or later and a storage
     directory not on overlay or a network file system. With `fuse-overlayfs` as `mount_program`, for example when
     running Podman inside an md container, every commit reads the whole image.
+  - Rootless Podman still takes minutes to start each fork on a large image such as md-user: `--userns=keep-id` makes
+    it copy every new image into the container's ID mapping, and each fork snapshot is a new image. `md start` pays
+    the same once per new image. Docker forks take seconds.
