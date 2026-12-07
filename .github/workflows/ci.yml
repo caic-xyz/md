@@ -75,9 +75,11 @@ jobs:
           fi
 
   # Runs the smoke test (end-to-end container lifecycle) with code coverage.
+  # It runs on arm64: the runner image and md-user both lack the x64-only
+  # Android SDK there, which leaves more disk for the image stores.
   smoke:
-    name: "smoke: ${{matrix.runtime}} on ubuntu-latest"
-    runs-on: ubuntu-latest
+    name: "smoke: ${{matrix.runtime}} on ubuntu-26.04-arm"
+    runs-on: ubuntu-26.04-arm
     defaults:
       run:
         shell: bash

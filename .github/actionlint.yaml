@@ -1,0 +1,10 @@
+# Configure actionlint for GitHub-hosted runner labels newer than its own list.
+
+# Copyright 2026 Marc-Antoine Ruel. All rights reserved.
+# Use of this source code is governed under the Apache License, Version 2.0
+# that can be found in the LICENSE file.
+
+self-hosted-runner:
+  # TODO: Drop once actionlint lists ubuntu-26.04-arm; v1.7.12 does not.
+  labels:
+    - ubuntu-26.04-arm
