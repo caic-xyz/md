@@ -92,6 +92,12 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: x
     steps:
+      - name: Show runner disks
+        # GitHub is moving hosted runners to a single disk, so /mnt may not be
+        # a separate device. lsblk also lists attached disks nothing mounts.
+        run: |
+          lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS
+          df -h
       - name: Configure Docker storage
         if: matrix.runtime == 'docker'
         # md fork commits a container. Only the overlay2 graph driver with
