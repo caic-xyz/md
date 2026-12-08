@@ -39,6 +39,9 @@
 - The container's `~/src/AGENTS.md` asks the agent to commit its work in repositories it clones under `~/src`, and no
   longer asks it to list them in its final reply.
 - Library: `md.New` and `containers.Discover` now return an error when `logger` is `nil` instead of falling back to `slog.Default()`. Pass an explicit `*slog.Logger` (such as `slog.New(slog.DiscardHandler)` or `slog.Default()`).
+- Building a specialized image installs coding agents one to two minutes faster: DeepSeek Harness (`dsh`) now
+  installs through pnpm instead of npm, in its own pnpm global environment, so the executable moves from
+  `~/.local/bin` to `~/.local/share/pnpm/bin`. Both directories are on md-user's `PATH`.
 
 ## Documentation updates
 

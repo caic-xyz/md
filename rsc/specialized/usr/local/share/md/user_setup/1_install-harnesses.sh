@@ -37,10 +37,12 @@ fi
 pnpm add -g --allow-build=opencode-ai \
   @openai/codex@latest @earendil-works/pi-coding-agent@latest opencode-ai@1
 
-# Use npm's flat layout to work around dsh's native-loader resolution bug
-# with pnpm's global virtual store:
+# dsh's native loader cannot resolve its platform binding from pnpm's global
+# virtual store, so give its global environment its own virtual store:
 # https://github.com/deepseek-ai/deepseek-harness/discussions/9432
-npm install -g --prefix "$HOME/.local" @deepseek-ai/dsh@latest
+# pnpm installs it in seconds; npm took one to two minutes to resolve its
+# 669 packages.
+pnpm add -g --config.enable-global-virtual-store=false @deepseek-ai/dsh@latest
 
 # A custom install directory avoids the installer's shell-profile edits.
 # The endpoint can serve a gzip Content-Encoding even without Accept-Encoding.
