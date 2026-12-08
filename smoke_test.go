@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"os"
 	"os/exec"
@@ -762,6 +763,33 @@ func TestSmoke(t *testing.T) {
 
 				t.Run("reduced_image_reaches_ssh", func(t *testing.T) {
 					ct := launchSmokeContainer(t, t.Context(), client, reduced, rt+"-debian-slim", false)
+
+					t.Run("kvm", func(t *testing.T) {
+						if !kvmAvailable() {
+							t.Skip("host /dev/kvm is unavailable")
+						}
+						out, err := ct.runCmd(t.Context(), "", ct.SSHCommand(nil,
+							"test -c /dev/kvm && if ( : <> /dev/kvm ) 2>/dev/null; then echo open; else echo denied; fi"))
+						if err != nil {
+							t.Fatalf("probe /dev/kvm over SSH: %v\n%s", err, out)
+						}
+						access := strings.TrimSpace(out)
+						if access != "open" && (access != "denied" || !rootlessRuntime) {
+							t.Fatalf("unexpected KVM access over SSH: %q", access)
+						}
+
+						logger := ct.Logger
+						t.Cleanup(func() { ct.Logger = logger })
+						var logs strings.Builder
+						ct.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+						if err := ct.waitForSSH(t.Context(), time.Now().Add(containerSSHReadyTimeout)); err != nil {
+							t.Fatal(err)
+						}
+						warned := strings.Contains(logs.String(), "the SSH user cannot open /dev/kvm")
+						if warned != (access == "denied") {
+							t.Fatalf("KVM access %q, unexpected startup logs %q", access, logs.String())
+						}
+					})
 
 					// The specialized build provisions the account, since the base image has
 					// none, and resets the base image's USER and ENTRYPOINT: otherwise the

@@ -1,5 +1,9 @@
 # Pending md release notes
 
+- md warns during SSH startup when a container has `/dev/kvm` but the SSH user cannot open it. The task can still run
+  without KVM. On rootless Podman, grant the host account a user ACL with `sudo setfacl -m "u:$(id -u):rw" /dev/kvm`
+  or use a rootful runtime. If `setfacl` is missing on Debian or Ubuntu, run `sudo apt install acl` first.
+  Device recreation and systemd's `uaccess` policy can remove a manually added ACL.
 - Runtime discovery no longer gives up on Docker after 5 seconds of `docker buildx version`. On a loaded host the
   check timed out and md silently fell back to Podman, so `md prune` and caic skipped Docker.
 - `md prune` and `Client.PruneImages` remove untagged md images again on Docker 29, which stopped listing untagged
@@ -45,6 +49,13 @@
 
 ## Documentation updates
 
+- In the `md start` section of `docs.caic.xyz/md/commands.md`, explain that rootless Podman can expose `/dev/kvm`
+  even though the SSH account cannot use the host KVM group. An administrator can grant read/write access to the
+  host UID that launches md with `sudo setfacl -m "u:$(id -u):rw" /dev/kvm`. Run the command from that user's
+  shell. If `setfacl` is missing on Debian or Ubuntu, run `sudo apt install acl` first. The ACL applies to SSH
+  sessions through the mapped UID. Device recreation removes the ACL, and
+  systemd can remove it when local seat or device state changes on hosts that manage KVM through `uaccess`.
+  For unattended tasks that need reliable KVM access, use a rootful runtime if the host cannot maintain the ACL.
 - In the `md fork` section of `docs.caic.xyz/md/commands.md`, state which storage setups make forks fast. `md fork`
   commits the container, running or stopped, which takes seconds only when the runtime archives just the container's
   writable layer; otherwise it reads every file of the image, which takes minutes for md-user. Check with `docker info`

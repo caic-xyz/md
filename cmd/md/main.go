@@ -2248,8 +2248,8 @@ func (e *exitCodeError) Unwrap() error {
 	return e.err
 }
 
-// printSubcommandUsage prints flag defaults followed by harness and cache
-// reference tables.
+// printSubcommandUsage prints flag defaults, harness and cache reference tables,
+// and KVM setup help for commands that launch containers.
 func printSubcommandUsage(fs *flag.FlagSet) {
 	w := fs.Output()
 	_, _ = fmt.Fprintf(w, "Usage of %s:\n", fs.Name())
@@ -2268,6 +2268,12 @@ func printSubcommandUsage(fs *flag.FlagSet) {
 		desc := md.WellKnownCaches[name][0].Description
 		_, _ = fmt.Fprintf(w, "  %-12s %s\n", name, desc)
 	}
+	_, _ = fmt.Fprintln(w, `
+KVM with rootless Podman
+  If setfacl is missing on Debian or Ubuntu, run sudo apt install acl first.
+  Run the ACL command from the host account that runs md.
+    sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+  Device recreation and systemd's uaccess policy can remove this ACL.`)
 }
 
 // wellKnownCacheList returns a sorted comma-separated list of well-known cache

@@ -4684,17 +4684,24 @@ func gitRebaseInProgress(ctx context.Context, g *git.Checkout) (bool, error) {
 	return false, nil
 }
 
-// waitForSSH runs a trivial SSH command in a retry loop until it succeeds or
-// the deadline is exceeded. This confirms SSH is fully operational after the
-// TCP socket opens (sshd may need a few more milliseconds to accept auth).
+// waitForSSH confirms the SSH account can run commands and reports an
+// inaccessible KVM device without failing startup.
 func (c *Container) waitForSSH(ctx context.Context, deadline time.Time) error {
 	var lastErr error
-	sshArgs := c.SSHCommand(nil, "true")
+	// Rootless runtimes can expose the device without mapping the host kvm
+	// group. Probe it after sshd has initialized the account's groups.
+	const kvmDenied = "md: kvm open failed"
+	sshArgs := c.SSHCommand(nil, "[ ! -c /dev/kvm ] || ( : <> /dev/kvm ) 2>/dev/null || printf '%s\\n' '"+kvmDenied+"'")
 	c.Logger.Log(ctx, slog.LevelDebug, "ssh", "cmd", sshArgs)
 	for {
 		cmd := exec.CommandContext(ctx, sshArgs[0], sshArgs[1:]...) //nolint:gosec // args are from trusted SSH config
 		cmd.Env = c.commandEnv()
 		if out, err := cmd.CombinedOutput(); err == nil {
+			if slices.Contains(strings.Split(string(out), "\n"), kvmDenied) {
+				c.Logger.WarnContext(ctx, "KVM acceleration unavailable: the SSH user cannot open /dev/kvm",
+					"runtime", c.Runtime.Name(),
+					"hint", "On rootless Podman, see md start --help for /dev/kvm ACL setup or use a rootful runtime")
+			}
 			return nil
 		} else {
 			lastErr = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
