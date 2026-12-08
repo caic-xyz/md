@@ -85,9 +85,8 @@ jobs:
         shell: bash
     strategy:
       fail-fast: false
-      # Run Docker and Podman on separate runners. They use separate image
-      # stores and unpack large base images; sharing one runner can exhaust
-      # /mnt. Podman's private store lives under TMPDIR.
+      # Run Docker and Podman on separate runners, in parallel. Each unpacks
+      # md-user into its own image store on the runner's single disk.
       matrix:
         runtime: [docker, podman]
     env:
@@ -108,14 +107,7 @@ jobs:
           sudo systemctl stop docker.service docker.socket containerd.service
           sudo mkdir -p /etc/docker
           echo '{"features": {"containerd-snapshotter": false}}' | sudo tee /etc/docker/daemon.json
-          sudo rm -rf /var/lib/docker
-          sudo mkdir -p /mnt/docker
-          sudo ln -s /mnt/docker /var/lib/docker
           sudo systemctl start containerd.service docker.service
-      - name: Prepare smoke temporary storage
-        run: |
-          sudo mkdir -p /mnt/go-test-tmp
-          sudo chown "$USER:$USER" /mnt/go-test-tmp
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
@@ -123,7 +115,6 @@ jobs:
       - name: "Check: go test -tags=smoke (short)"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TMPDIR: /mnt/go-test-tmp
         run: go test -tags=smoke -run 'TestSmoke/${{matrix.runtime}}$' -short -v -timeout 30m -covermode=count -coverprofile coverage_smoke.txt
       - uses: codecov/codecov-action@v7
         with:

@@ -29,7 +29,19 @@ import (
 )
 
 func newSmokeClient(t *testing.T, rt string) *Client {
-	tmp := t.TempDir()
+	// GitHub discards the runner with its disk after the job, so on CI the
+	// client directory, which holds Podman's private store, stays behind:
+	// deleting a store that held md-user takes about a minute.
+	keepStore := os.Getenv("GITHUB_ACTIONS") == "true"
+	var tmp string
+	if keepStore {
+		var err error
+		if tmp, err = os.MkdirTemp("", "md-smoke-"); err != nil { //nolint:usetesting // t.TempDir would delete the store.
+			t.Fatal(err)
+		}
+	} else {
+		tmp = t.TempDir()
+	}
 	tmpHome := filepath.Join(tmp, "home")
 	if err := os.MkdirAll(tmpHome, 0o700); err != nil {
 		t.Fatalf("create home: %v", err)
@@ -72,11 +84,12 @@ func newSmokeClient(t *testing.T, rt string) *Client {
 	// `podman system reset` would also kill the user's rootless pause process
 	// and delete the libpod tmp dir, which the user's other Podman stores share,
 	// so the cleanup removes only this store's containers and directories.
-	// Removing a large store can take over two minutes on a loaded CI runner.
 	if rt == "podman" {
 		if err := checkSmokePodmanStore(t.Context(), client); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if rt == "podman" && !keepStore {
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
 			defer cancel()
@@ -650,9 +663,8 @@ func TestSmoke(t *testing.T) {
 
 			client := newSmokeClient(t, rt)
 			// Nothing removes images during the run, so the end state bounds its
-			// peak disk use. CI keeps both runtimes' stores on the TMPDIR
-			// filesystem; / shows whether that is a separate device. This cleanup
-			// runs before the store's own.
+			// peak disk use. Docker's store is on /, Podman's under TMPDIR. This
+			// cleanup runs before the store's own.
 			t.Cleanup(func() {
 				out, err := exec.CommandContext(context.WithoutCancel(t.Context()), "df", "-h", os.TempDir(), "/").CombinedOutput() //nolint:gosec // TMPDIR is the test's own setting.
 				if err != nil {
