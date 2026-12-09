@@ -2158,7 +2158,11 @@ func (a *app) cmdPrune(ctx context.Context, args []string) error {
 	}
 	var errs []error
 	for _, rt := range runtimes {
-		client := &md.Client{Logger: a.logger, Runtime: rt}
+		client, err := a.clientForRuntime(ctx, rt)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("pruning %s: %w", rt.Name(), err))
+			continue
+		}
 		names, err := client.PruneImages(ctx, os.Stdout, os.Stderr)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("pruning %s: %w", rt.Name(), err))

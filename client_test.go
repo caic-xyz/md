@@ -636,6 +636,37 @@ func TestClient(t *testing.T) {
 			}
 		})
 	})
+	t.Run("lockBuild", func(t *testing.T) {
+		t.Parallel()
+		// Two clients sharing a config directory stand in for two md processes.
+		home := t.TempDir()
+		logger := logtest.New(t)
+		holder, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiter, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := holder.lockBuild(t.Context(), io.Discard, false); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		t.Cleanup(cancel)
+		var out strings.Builder
+		if err := waiter.lockBuild(ctx, &out, false); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("lockBuild while held = %v, want %v", err, context.DeadlineExceeded)
+		}
+		if !strings.Contains(out.String(), "Waiting for another md process") {
+			t.Errorf("output = %q, want wait notice", out.String())
+		}
+		holder.unlockBuild(t.Context())
+		if err := waiter.lockBuild(t.Context(), io.Discard, false); err != nil {
+			t.Fatalf("lockBuild after release: %v", err)
+		}
+		waiter.unlockBuild(t.Context())
+	})
 	t.Run("PruneImages", func(t *testing.T) {
 		t.Parallel()
 		t.Run("untagged", func(t *testing.T) {
@@ -644,21 +675,28 @@ func TestClient(t *testing.T) {
 			// dangling=true still lists them. sha256:old is a specialized
 			// build on md-user, so it carries both labels; sha256:base is an
 			// earlier md-user pull, which has no md.image_type label.
+			// sha256:recent was just built, so another process may be about to
+			// create a container from it.
 			rt := &danglingImageRuntime{
 				tagged: "md-specialized-current",
 				dangling: map[string]string{
-					"label=md.image_type": "sha256:old\nsha256:snapshot\nsha256:inuse",
+					"label=md.image_type": "sha256:old\nsha256:snapshot\nsha256:inuse\nsha256:recent",
 					"label=org.opencontainers.image.source=" + mdSourceURL: "sha256:base\nsha256:old",
 				},
 				imageTypes: map[string]string{
 					"md-specialized-current": imageTypeSpecialized,
 					"sha256:inuse":           imageTypeSpecialized,
 					"sha256:old":             imageTypeSpecialized,
+					"sha256:recent":          imageTypeSpecialized,
 					"sha256:snapshot":        imageTypeForkSnapshot,
 				},
-				inUse: "sha256:inuse",
+				inUse:  "sha256:inuse",
+				recent: "sha256:recent",
 			}
-			c := &Client{Runtime: rt}
+			c, err := newClient(t.Context(), t.TempDir(), logtest.New(t), rt, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
 			removed, err := c.PruneImages(t.Context(), io.Discard, io.Discard)
 			if err != nil {
 				t.Fatal(err)
@@ -1252,7 +1290,8 @@ func (r *retagRuntime) Run(ctx context.Context, dir string, args ...string) (str
 // danglingImageRuntime lists md images the way Docker 29 does: untagged images
 // appear only under the dangling=true filter. dangling maps a label filter to
 // the IDs of the untagged images it selects. imageTypes maps an image to its
-// md.image_type label; fork snapshots are old enough to prune.
+// md.image_type label. recent names the one image created just now; the others
+// are old enough to prune.
 type danglingImageRuntime struct {
 	containers.Runtime
 
@@ -1260,6 +1299,7 @@ type danglingImageRuntime struct {
 	dangling   map[string]string
 	imageTypes map[string]string
 	inUse      string
+	recent     string
 	removed    []string
 }
 
@@ -1283,7 +1323,10 @@ func (r *danglingImageRuntime) Run(_ context.Context, _ string, args ...string) 
 			return args[2], nil
 		case `{{index .Config.Labels "md.image_type"}}`:
 			return r.imageTypes[args[2]], nil
-		case `{{index .Config.Labels "md.fork_snapshot_created_unix"}}`:
+		case `{{index .Config.Labels "md.created_unix"}}`:
+			if args[2] == r.recent {
+				return strconv.FormatInt(time.Now().Unix(), 10), nil
+			}
 			return "1", nil
 		}
 	case "ps":
@@ -1364,18 +1407,8 @@ func newImageDecisionTestClient(t *testing.T, imageName, baseImage string) (*Cli
 		baseDigest: "ghcr.io/caic-xyz/md-user@sha256:base",
 		arch:       "amd64",
 	}
-	c := &Client{
-		Home:          home,
-		XDGConfigHome: filepath.Join(home, ".config"),
-		XDGDataHome:   filepath.Join(home, ".local", "share"),
-		XDGStateHome:  filepath.Join(home, ".local", "state"),
-		HostKeyPath:   filepath.Join(home, ".config", "md", "ssh_host_ed25519_key"),
-		UserKeyPath:   filepath.Join(home, ".ssh", "md"),
-		Logger:        logtest.New(t),
-		Runtime:       rt,
-	}
-	c.keysDir = filepath.Join(c.XDGConfigHome, "md")
-	if err := c.setupSSH(io.Discard); err != nil {
+	c, err := newClient(t.Context(), home, logtest.New(t), rt, io.Discard)
+	if err != nil {
 		t.Fatal(err)
 	}
 	user, err := c.userIdentity(t.Context())
@@ -1579,7 +1612,7 @@ func (r *imageDecisionRuntime) inspectSpecializedImage(format string) (string, e
 			return imageTypeForkSnapshot, nil
 		}
 		return imageTypeSpecialized, nil
-	case `{{index .Config.Labels "md.fork_snapshot_created_unix"}}`:
+	case `{{index .Config.Labels "md.created_unix"}}`:
 		return "1", nil
 	default:
 		return "", fmt.Errorf("unexpected specialized image format: %s", format)
@@ -1617,18 +1650,9 @@ func testImageInspectArgs(args []string) (image, format string, ok bool) {
 }
 
 func newTestClient(t *testing.T, home, runtimePath string) *Client {
-	c := &Client{
-		Home:          home,
-		XDGConfigHome: filepath.Join(home, ".config"),
-		XDGDataHome:   filepath.Join(home, ".local", "share"),
-		XDGStateHome:  filepath.Join(home, ".local", "state"),
-		HostKeyPath:   filepath.Join(home, ".config", "md", "ssh_host_ed25519_key"),
-		UserKeyPath:   filepath.Join(home, ".ssh", "md"),
-		Logger:        logtest.New(t),
-	}
-	c.Runtime = testRuntime(t, runtimePath, c.Logger, nil)
-	c.keysDir = filepath.Join(c.XDGConfigHome, "md")
-	if err := c.setupSSH(io.Discard); err != nil {
+	logger := logtest.New(t)
+	c, err := newClient(t.Context(), home, logger, testRuntime(t, runtimePath, logger, nil), io.Discard)
+	if err != nil {
 		t.Fatal(err)
 	}
 	return c

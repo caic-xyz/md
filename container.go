@@ -1765,8 +1765,10 @@ func (c *Container) Launch(ctx context.Context, stdout, stderr io.Writer, opts *
 	c.Sudo = opts.Sudo
 	// Keep the image protected until the runtime creates its container.
 	err = func() error {
-		c.buildMu.Lock()
-		defer c.buildMu.Unlock()
+		if err := c.lockBuild(ctx, stdout, opts.Quiet); err != nil {
+			return err
+		}
+		defer c.unlockBuild(ctx)
 		id, err := c.ensureImageLocked(ctx, stdout, stderr, baseImage, opts.Platform, opts.Caches, opts.Quiet)
 		if err != nil {
 			return err
@@ -2750,8 +2752,10 @@ func (c *Container) Fork(ctx context.Context, stdout, stderr io.Writer, opts *Fo
 	fork.Sudo = startOpts.Sudo
 	// Protect the snapshot from its creation until its container exists.
 	err = func() error {
-		c.buildMu.Lock()
-		defer c.buildMu.Unlock()
+		if err := c.lockBuild(ctx, stdout, opts.Quiet); err != nil {
+			return err
+		}
+		defer c.unlockBuild(ctx)
 		if _, err := c.Runtime.Run(ctx, "", commitArgs...); err != nil {
 			return fmt.Errorf("docker commit: %w", err)
 		}
@@ -2970,7 +2974,7 @@ func forkSnapshotConfigChanges(labelCSV string, now time.Time) []string {
 	// from the source, which runs on a specialized image or an earlier snapshot.
 	changes = append(changes,
 		"LABEL md.image_type="+imageTypeForkSnapshot,
-		"LABEL "+forkSnapshotCreatedLabel+"="+strconv.FormatInt(now.Unix(), 10),
+		"LABEL "+createdLabel+"="+strconv.FormatInt(now.Unix(), 10),
 	)
 	return changes
 }
@@ -4822,7 +4826,7 @@ func (c *Container) refreshRuntimeFields(ctx context.Context) error {
 
 // ensureImageLocked checks whether the user image needs rebuilding and, if so,
 // builds it. Returns the immutable image ID so concurrent tag updates do not
-// affect the container launch. The caller must hold Client.buildMu until the
+// affect the container launch. The caller must hold Client.lockBuild until the
 // runtime has created the container to prevent pruning between build and launch.
 func (c *Container) ensureImageLocked(ctx context.Context, stdout, stderr io.Writer, baseImage, platform string, caches []CacheMount, quiet bool) (string, error) {
 	p := Platform(platform).Resolve()

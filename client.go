@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/caic-xyz/md/containers"
+	"github.com/gofrs/flock"
 )
 
 // DefaultMaxCPUs selects an automatic CPU limit at container launch: leave two
@@ -123,12 +124,13 @@ func FormatBytes(n int64) string {
 const (
 	specializedBuildContextPrefix = "rsc/specialized"
 
-	// forkSnapshotCreatedLabel records when Fork committed a snapshot.
-	forkSnapshotCreatedLabel = "md.fork_snapshot_created_unix"
-	// forkSnapshotPruneAge keeps pruning off a snapshot that a Fork in another
-	// process has committed but not yet used to create its container; buildMu
-	// only serializes forks and pruning within one process.
-	forkSnapshotPruneAge = 15 * time.Minute
+	// createdLabel records the Unix time md built a specialized image or
+	// committed a fork snapshot.
+	createdLabel = "md.created_unix"
+	// recentImageAge keeps PruneImages off an image created this recently, in
+	// case a process that does not hold the build lock, such as an older md,
+	// is about to create a container from it.
+	recentImageAge = 15 * time.Minute
 )
 
 // newClient is like New but allows overriding the home and runtime. When
@@ -175,13 +177,15 @@ func newClient(ctx context.Context, home string, logger *slog.Logger, rt contain
 		digestCache:    make(map[string]remoteDigestEntry),
 	}
 	c.keysDir = filepath.Join(c.XDGConfigHome, "md")
+	c.buildLock = flock.New(filepath.Join(c.keysDir, "build.lock"))
 	if err := c.setupSSH(stdout); err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
-// Client holds global MD tool state (paths, image config, SSH keys).
+// Client holds global MD tool state (paths, image config, SSH keys). Create it
+// with [New].
 type Client struct {
 	// Paths.
 	Home          string
@@ -234,9 +238,12 @@ type Client struct {
 	// environments (podman, ssh, git, etc.).
 	env []string
 
-	// buildMu serializes builds, warmups, pruning, and launches through container
-	// creation so pruning cannot remove an image being prepared for launch.
-	buildMu sync.Mutex
+	// buildMu and buildLock serialize builds, warmups, pruning, and launches
+	// through container creation so pruning cannot remove an image being
+	// prepared for launch: buildMu within this process, buildLock across md
+	// processes sharing the config directory. Use lockBuild and unlockBuild.
+	buildMu   sync.Mutex
+	buildLock *flock.Flock
 
 	// mu protects digestCache and imageBuildCache.
 	mu sync.Mutex
@@ -340,8 +347,10 @@ func (c *Client) Get(ctx context.Context, name string) (*Container, error) {
 // BuildImage builds the base Docker images locally for platform:
 // first md-root-local, then md-user-local on top of it.
 func (c *Client) BuildImage(ctx context.Context, stdout, stderr io.Writer, platform Platform) (retErr error) {
-	c.buildMu.Lock()
-	defer c.buildMu.Unlock()
+	if err := c.lockBuild(ctx, stdout, false); err != nil {
+		return err
+	}
+	defer c.unlockBuild(ctx)
 	platform = platform.Resolve()
 	if err := platform.Validate(); err != nil {
 		return err
@@ -437,8 +446,10 @@ type WarmupOpts struct {
 // of an earlier build from the same base image and setup scripts; Force rebuilds
 // every layer, reinstalling current coding agents. Returns true if a build ran.
 func (c *Client) Warmup(ctx context.Context, stdout, stderr io.Writer, opts *WarmupOpts) (bool, error) {
-	c.buildMu.Lock()
-	defer c.buildMu.Unlock()
+	if err := c.lockBuild(ctx, stdout, opts.Quiet); err != nil {
+		return false, err
+	}
+	defer c.unlockBuild(ctx)
 	baseImage := opts.BaseImage
 	if baseImage == "" {
 		baseImage = DefaultBaseImage + ":latest"
@@ -479,8 +490,10 @@ func (c *Client) Warmup(ctx context.Context, stdout, stderr io.Writer, opts *War
 // container keeps its image; pruning only drops its tag. Returns the list of
 // removed or untagged image names, or IDs for untagged images.
 func (c *Client) PruneImages(ctx context.Context, stdout, stderr io.Writer) ([]string, error) {
-	c.buildMu.Lock()
-	defer c.buildMu.Unlock()
+	if err := c.lockBuild(ctx, stdout, false); err != nil {
+		return nil, err
+	}
+	defer c.unlockBuild(ctx)
 	defer c.invalidateImageBuildCache()
 	candidates, err := c.mdImageCandidates(ctx)
 	if err != nil {
@@ -760,10 +773,13 @@ func (c *Client) mdImageCandidates(ctx context.Context) ([]string, error) {
 			continue
 		}
 		switch strings.TrimSpace(imageType) {
-		case imageTypeSpecialized:
-			allImages = append(allImages, target)
-		case imageTypeForkSnapshot:
-			if c.forkSnapshotIsPrunable(ctx, target, now) {
+		case imageTypeSpecialized, imageTypeForkSnapshot:
+			recent, err := c.imageIsRecent(ctx, target, now)
+			if err != nil {
+				c.Logger.Log(ctx, slog.LevelDebug, "skipping image with unreadable creation label", "image", target, "err", err)
+				continue
+			}
+			if !recent {
 				allImages = append(allImages, target)
 			}
 		case "", "<no value>":
@@ -825,20 +841,46 @@ func (c *Client) imageIsInUse(ctx context.Context, image string, inUse []string)
 	return slices.Contains(inUse, id)
 }
 
-// forkSnapshotIsPrunable reports whether a fork snapshot is older than
-// forkSnapshotPruneAge. A snapshot without a readable creation time is kept.
-func (c *Client) forkSnapshotIsPrunable(ctx context.Context, image string, now time.Time) bool {
-	created, err := c.imageLabel(ctx, image, forkSnapshotCreatedLabel)
+// imageIsRecent reports whether image carries a createdLabel younger than
+// recentImageAge. An image without a valid label predates the label and is not
+// recent.
+func (c *Client) imageIsRecent(ctx context.Context, image string, now time.Time) (bool, error) {
+	created, err := c.imageLabel(ctx, image, createdLabel)
 	if err != nil {
-		c.Logger.Log(ctx, slog.LevelDebug, "skipping fork snapshot with unreadable creation label", "image", image, "err", err)
-		return false
+		return false, err
 	}
-	createdUnix, err := strconv.ParseInt(strings.TrimSpace(created), 10, 64)
-	if err != nil || createdUnix <= 0 {
-		c.Logger.Log(ctx, slog.LevelDebug, "skipping fork snapshot with invalid creation label", "image", image, "created", created, "err", err)
-		return false
+	createdUnix, parseErr := strconv.ParseInt(strings.TrimSpace(created), 10, 64)
+	return parseErr == nil && createdUnix > 0 && now.Before(time.Unix(createdUnix, 0).Add(recentImageAge)), nil
+}
+
+// lockBuild acquires buildMu, then buildLock, waiting for another md process
+// that holds buildLock and reporting the wait unless quiet.
+func (c *Client) lockBuild(ctx context.Context, stdout io.Writer, quiet bool) error {
+	if c.buildLock == nil {
+		return errors.New("md.Client has no build lock; create it with md.New")
 	}
-	return !now.Before(time.Unix(createdUnix, 0).Add(forkSnapshotPruneAge))
+	c.buildMu.Lock()
+	ok, err := c.buildLock.TryLock()
+	if err == nil && !ok {
+		if !quiet {
+			_, _ = fmt.Fprintf(stdout, "- Waiting for another md process to release %s ...\n", c.buildLock.Path())
+		}
+		// TryLockContext returns an error unless it acquires the lock.
+		_, err = c.buildLock.TryLockContext(ctx, 250*time.Millisecond)
+	}
+	if err != nil {
+		c.buildMu.Unlock()
+		return fmt.Errorf("locking %s: %w", c.buildLock.Path(), err)
+	}
+	return nil
+}
+
+// unlockBuild releases the locks lockBuild acquired.
+func (c *Client) unlockBuild(ctx context.Context) {
+	if err := c.buildLock.Unlock(); err != nil {
+		c.Logger.Log(ctx, slog.LevelWarn, "unlocking build lock", "path", c.buildLock.Path(), "err", err)
+	}
+	c.buildMu.Unlock()
 }
 
 func (c *Client) imageLabel(ctx context.Context, image, label string) (string, error) {
@@ -1767,7 +1809,9 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 	if noCache {
 		buildArgs = append(buildArgs, "--no-cache")
 	}
-	buildArgs = append(buildArgs, "--platform", platform, "-t", imageName, "--iidfile", filepath.ToSlash(iidFile))
+	// The creation time is a build argument, not a Dockerfile LABEL, so it never
+	// changes a cached layer.
+	buildArgs = append(buildArgs, "--platform", platform, "-t", imageName, "--iidfile", filepath.ToSlash(iidFile), "--label", createdLabel+"="+strconv.FormatInt(time.Now().Unix(), 10))
 	for _, a := range active {
 		buildArgs = append(buildArgs, "--build-context", fmt.Sprintf("cache-%s=%s", a.cm.Name, filepath.ToSlash(a.hostPath)))
 	}

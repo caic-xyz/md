@@ -144,6 +144,10 @@ func TestCmdPrune(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv(fakePruneRuntimeEnv, "1")
 	t.Setenv("DOCKER_BUILDKIT", "")
 	t.Setenv("PATH", dir)

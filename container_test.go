@@ -5987,7 +5987,7 @@ func TestFork(t *testing.T) {
 			"ENV MD_TAILSCALE=",
 			"ENV TAILSCALE_AUTHKEY=",
 			"LABEL custom.label=",
-			"LABEL md.fork_snapshot_created_unix=123",
+			"LABEL md.created_unix=123",
 			"LABEL md.image_type=fork-snapshot",
 			"LABEL md.sudo-password=",
 			"LABEL md.sudo=",
