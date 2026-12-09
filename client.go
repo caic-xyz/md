@@ -131,15 +131,6 @@ const (
 	forkSnapshotPruneAge = 15 * time.Minute
 )
 
-// New creates a Client with global MD tool config and initialises SSH
-// infrastructure (keys, authorized_keys, config.d include).
-//
-// logger must be non-nil. When rt is nil, New discovers Docker or Podman using
-// ctx.
-func New(ctx context.Context, logger *slog.Logger, rt containers.Runtime, stdout io.Writer) (*Client, error) {
-	return newClient(ctx, "", logger, rt, stdout)
-}
-
 // newClient is like New but allows overriding the home and runtime. When
 // home is empty, os.UserHomeDir() is used and XDG_* env vars are respected.
 // When home is explicit, all paths derive from it unconditionally. When runtime
@@ -257,6 +248,15 @@ type Client struct {
 	// label inspections. Cache hits verify the image ID; builds and pruning
 	// invalidate the decision. Protected by mu.
 	imageBuildCache *imageBuildCacheEntry
+}
+
+// New creates a Client with global MD tool config and initialises SSH
+// infrastructure (keys, authorized_keys, config.d include).
+//
+// logger must be non-nil. When rt is nil, New discovers Docker or Podman using
+// ctx.
+func New(ctx context.Context, logger *slog.Logger, rt containers.Runtime, stdout io.Writer) (*Client, error) {
+	return newClient(ctx, "", logger, rt, stdout)
 }
 
 // Close implements [io.Closer].

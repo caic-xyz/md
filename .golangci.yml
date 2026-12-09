@@ -1,15 +1,14 @@
-# Static analysis linter rules and enabled checks for the Go codebase.
-
 # Copyright 2025 Marc-Antoine Ruel. All rights reserved.
 # Use of this source code is governed under the Apache License, Version 2.0
 # that can be found in the LICENSE file.
 
+# Static analysis and formatting rules for the Go code.
 version: "2"
 run:
-  tests: true
   allow-parallel-runners: true
   build-tags:
     - smoke
+  tests: true
 linters:
   enable:
     - asasalint
@@ -35,12 +34,12 @@ linters:
     - gocheckcompilerdirectives
     - gochecksumtype
     - gocritic
-    - gosmopolitan
-    - gosec
     - godoclint
     - godot
     - gomoddirectives
     - goprintffuncname
+    - gosec
+    - gosmopolitan
     - grouper
     - idiomcheck
     - iface
@@ -50,8 +49,8 @@ linters:
     - iotamixing
     - loggercheck
     - makezero
-    - mirror
     - methodfilecheck
+    - mirror
     - modernize
     - musttag
     - nakedret
@@ -73,7 +72,6 @@ linters:
     - tparallel
     - unconvert
     - unparam
-    - unused
     - usestdlibvars
     - usetesting
     - wastedassign
@@ -86,17 +84,12 @@ linters:
         settings: {}
       idiomcheck:
         type: module
-        description: Test and set idioms of the owner's Go rules.
+        description: Owner Go idioms for test helpers, sets, test defers and sleeps, method tests, typed constants and test logs.
         settings: {}
       methodfilecheck:
         type: module
         description: Methods must be declared in the same file as their receiver type, in one contiguous block.
         settings: {}
-    funcorder:
-      orders:
-        - constructor
-        - public
-        - private
     exhaustive:
       default-signifies-exhaustive: true
     gocritic:
@@ -111,30 +104,13 @@ linters:
         - name: exported
           disabled: false
   exclusions:
-    generated: lax
     rules:
-      - path: (.+)\.go$
-        text: should have a package comment
       # Smoke tests deliberately serialize expensive container lifecycle steps.
       - path: smoke_test\.go
         linters:
           - paralleltest
           - tparallel
-    paths:
-      - third_party$
-      - builtin$
-      - examples$
 formatters:
   enable:
     - gofmt
     - goimports
-  settings:
-    gofmt:
-      # Simplify the code the way gofmt -s does.
-      simplify: true
-  exclusions:
-    generated: lax
-    paths:
-      - third_party$
-      - builtin$
-      - examples$

@@ -6081,7 +6081,10 @@ func TestUnmarshalContainer(t *testing.T) {
 	})
 	t.Run("with_labels", func(t *testing.T) {
 		t.Parallel()
-		reposData, _ := json.Marshal([]Repo{{GitRoot: "/home/user/repo", Branches: []string{"main"}}})
+		reposData, err := json.Marshal([]Repo{{GitRoot: "/home/user/repo", Branches: []string{"main"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
 		reposB64 := base64.StdEncoding.EncodeToString(reposData)
 		raw := `{"Names":"md-repo-main","State":"running","CreatedAt":"2025-06-15 10:30:00 +0000 UTC","Labels":"md.repos=` + reposB64 + `,md.tailscale_tags=tag:md tag:ci-2,other=ignored"}`
 		ct, err := unmarshalContainer(t.Context(), testClient(t), []byte(raw))
@@ -6156,7 +6159,10 @@ func TestUnmarshalContainer(t *testing.T) {
 	t.Run("empty_repos", func(t *testing.T) {
 		t.Parallel()
 		// No-repo containers encode md.repos as an empty JSON array.
-		reposData, _ := json.Marshal([]Repo{})
+		reposData, err := json.Marshal([]Repo{})
+		if err != nil {
+			t.Fatal(err)
+		}
 		reposB64 := base64.StdEncoding.EncodeToString(reposData)
 		raw := `{"Names":"md-agent","State":"running","CreatedAt":"2025-06-15 10:30:00 +0000 UTC","Labels":"md.repos=` + reposB64 + `"}`
 		ct, err := unmarshalContainer(t.Context(), testClient(t), []byte(raw))
