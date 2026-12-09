@@ -8,7 +8,7 @@ package containers
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -187,7 +187,8 @@ func parsePodmanStats(line string) (*Stats, string, error) {
 	var raw podmanStats
 	if err := json.Unmarshal([]byte(line), &raw); err != nil {
 		if errors.Is(err, errStatsUnavailable) {
-			return nil, "", err
+			// encoding/json/v2 wraps the method's error with the member path.
+			return nil, "", errStatsUnavailable
 		}
 		return nil, "", fmt.Errorf("parsing Podman stats JSON: %w", err)
 	}

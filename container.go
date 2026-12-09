@@ -13,7 +13,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -5440,11 +5440,13 @@ func (c *Container) createContainer(ctx context.Context, stdout, stderr io.Write
 			"--cap-add=SYS_ADMIN",
 			"--device=/dev/fuse")
 	}
-	if reposJSON, err := json.Marshal(c.Repos); err == nil {
-		// Base64-encode so commas in JSON don't corrupt the comma-separated
-		// label parsing in unmarshalContainer.
-		runArgs = append(runArgs, "--label", "md.repos="+base64.StdEncoding.EncodeToString(reposJSON))
+	reposJSON, err := json.Marshal(c.Repos)
+	if err != nil {
+		return fmt.Errorf("encoding md.repos label: %w", err)
 	}
+	// Base64-encode so commas in JSON don't corrupt the comma-separated
+	// label parsing in unmarshalContainer.
+	runArgs = append(runArgs, "--label", "md.repos="+base64.StdEncoding.EncodeToString(reposJSON))
 	if opts.Display {
 		runArgs = append(runArgs, "--label", "md.display=1")
 	}
@@ -6631,7 +6633,7 @@ type podmanPortMapping struct {
 	HostIP        string `json:"host_ip"`
 	HostPort      uint16 `json:"host_port"`
 	ContainerPort uint16 `json:"container_port"`
-	Proto         string `json:"proto"`
+	Proto         string `json:"protocol"`
 }
 
 // psPorts handles Docker's string format and Podman's array format for the

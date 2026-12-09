@@ -9,7 +9,7 @@ package md
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -1192,9 +1192,7 @@ func (r *authKeyTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	*r.events = append(*r.events, "key")
 	var want tailscaleKey
-	dec := json.NewDecoder(req.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&want); err != nil {
+	if err := json.UnmarshalRead(req.Body, &want, json.RejectUnknownMembers(true)); err != nil {
 		return nil, err
 	}
 	if want.Capabilities == nil {

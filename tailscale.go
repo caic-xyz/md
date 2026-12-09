@@ -9,7 +9,7 @@ package md
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -69,7 +69,7 @@ type tailscaleKey struct {
 	// KeyType is "api", "auth", "client", or "federated".
 	KeyType string `json:"keyType,omitempty"`
 	// ExpirySeconds is the key's lifetime.
-	ExpirySeconds int64     `json:"expirySeconds,omitempty"`
+	ExpirySeconds int64     `json:"expirySeconds,omitzero"`
 	Created       time.Time `json:"created,omitzero"`
 	Updated       time.Time `json:"updated,omitzero"`
 	// Expires is zero for a key that never expires.
@@ -84,7 +84,7 @@ type tailscaleKey struct {
 	Tags        []string `json:"tags,omitempty"`
 	Description string   `json:"description,omitempty"`
 	// Invalid is true for a revoked or expired key.
-	Invalid bool `json:"invalid,omitempty"`
+	Invalid bool `json:"invalid,omitzero"`
 	// UserID is the creator; empty for keys that trust credentials created.
 	UserID string `json:"userId,omitempty"`
 	// Audience, Issuer, Subject, and CustomClaimRules match OIDC identity

@@ -9,7 +9,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -1105,13 +1106,13 @@ type containerListEntry struct {
 	State       string            `json:"state"`
 	Uptime      string            `json:"uptime"`
 	SSHPort     int32             `json:"ssh_port"`
-	VNCPort     int32             `json:"vncPort,omitempty"`
-	Display     bool              `json:"display,omitempty"`
-	Tailscale   bool              `json:"tailscale,omitempty"`
+	VNCPort     int32             `json:"vncPort,omitzero"`
+	Display     bool              `json:"display,omitzero"`
+	Tailscale   bool              `json:"tailscale,omitzero"`
 	FQDN        string            `json:"fqdn,omitempty"`
 	TailscaleID string            `json:"tailscale_id,omitempty"`
-	Sudo        bool              `json:"sudo,omitempty"`
-	USB         bool              `json:"usb,omitempty"`
+	Sudo        bool              `json:"sudo,omitzero"`
+	USB         bool              `json:"usb,omitzero"`
 	Repos       []md.Repo         `json:"repos,omitempty"`
 	Stats       *containers.Stats `json:"stats,omitempty"`
 }
@@ -1173,9 +1174,7 @@ func (a *app) cmdList(ctx context.Context, args []string) error {
 				entries[i].TailscaleID = n.ID
 			}
 		}
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(entries)
+		return json.MarshalEncode(jsontext.NewEncoder(os.Stdout, jsontext.WithIndent("  ")), entries)
 	}
 	if len(cts) == 0 {
 		fmt.Println("No running md containers")

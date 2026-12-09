@@ -19,7 +19,8 @@ import (
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -1205,8 +1206,8 @@ type cacheSpecLabelMount struct {
 	Description   string `json:"description,omitempty"`
 	HostPath      string `json:"hostPath"`
 	ContainerPath string `json:"containerPath"`
-	ReadOnly      bool   `json:"readOnly,omitempty"`
-	Shallow       bool   `json:"shallow,omitempty"`
+	ReadOnly      bool   `json:"readOnly,omitzero"`
+	Shallow       bool   `json:"shallow,omitzero"`
 }
 
 // activeCacheSpecLabel returns a base64-encoded JSON list of active cache
@@ -1235,7 +1236,9 @@ func activeCacheSpecLabel(active []activeCM) string {
 			Shallow:       m.Shallow,
 		}
 	}
-	data, err := json.Marshal(labelMounts)
+	// The label is informational, so a host path that is not valid UTF-8 is
+	// replaced with U+FFFD instead of failing the build.
+	data, err := json.Marshal(labelMounts, jsontext.AllowInvalidUTF8(true))
 	if err != nil {
 		panic("marshal active cache spec label: " + err.Error())
 	}

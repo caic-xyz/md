@@ -7,7 +7,7 @@
 package containers
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"maps"
 	"slices"
@@ -207,7 +207,7 @@ type podmanPortMapping struct {
 	HostIP        string `json:"host_ip"`
 	HostPort      uint16 `json:"host_port"`
 	ContainerPort uint16 `json:"container_port"`
-	Proto         string `json:"proto"`
+	Proto         string `json:"protocol"`
 }
 
 // psPorts handles Docker's string format and Podman's array format for Ports.

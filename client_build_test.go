@@ -8,7 +8,7 @@ package md
 
 import (
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"io/fs"
 	"os"
 	"path/filepath"

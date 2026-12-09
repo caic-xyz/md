@@ -11,7 +11,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -5181,12 +5183,14 @@ func TestContainer(t *testing.T) {
 						t.Fatalf("staged upstream refs remain: %s", got)
 					}
 					pushes, ssh := 0, 0
-					dec := json.NewDecoder(&log)
-					for dec.More() {
+					dec := jsontext.NewDecoder(&log)
+					for {
 						var record struct {
 							Cmd []string `json:"cmd"`
 						}
-						if err := dec.Decode(&record); err != nil {
+						if err := json.UnmarshalDecode(dec, &record); err == io.EOF {
+							break
+						} else if err != nil {
 							t.Fatal(err)
 						}
 						if len(record.Cmd) > 1 && record.Cmd[0] == "git" && record.Cmd[1] == "push" {
@@ -6056,6 +6060,26 @@ func TestFork(t *testing.T) {
 	})
 }
 
+func TestCacheSpecFromLabel(t *testing.T) {
+	t.Parallel()
+	t.Run("label_from_released_binary", func(t *testing.T) {
+		t.Parallel()
+		want := []CacheMount{
+			{Name: "go-mod", Description: "Go & modules", HostPath: "/home/me/go/pkg/mod", ContainerPath: "/home/user/go/pkg/mod", ReadOnly: true},
+			{Name: "keys", HostPath: "/home/me/.android", ContainerPath: "/home/user/.android", Shallow: true},
+		}
+		// Released binaries wrote md.cache_spec with this encoding/json v1
+		// call, which escapes & where v2 does not.
+		data, err := jsonv1.Marshal([]cacheSpecLabelMount{cacheSpecLabelMount(want[0]), cacheSpecLabelMount(want[1])})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cacheSpecFromLabel(base64.StdEncoding.EncodeToString(data)); !slices.Equal(got, want) {
+			t.Errorf("cacheSpecFromLabel = %+v, want %+v", got, want)
+		}
+	})
+}
+
 func TestUnmarshalContainer(t *testing.T) {
 	t.Parallel()
 	t.Run("valid", func(t *testing.T) {
@@ -6102,6 +6126,24 @@ func TestUnmarshalContainer(t *testing.T) {
 		}
 		if len(ct.Repos[0].Branches) != 1 || ct.Repos[0].Branches[0] != "main" {
 			t.Errorf("Repos[0].Branches = %v, want [main]", ct.Repos[0].Branches)
+		}
+	})
+	t.Run("label_from_released_binary", func(t *testing.T) {
+		t.Parallel()
+		want := Repo{GitRoot: "/home/user/R&D <repo>", Branches: []string{"main"}}
+		// Released binaries wrote md.repos with this encoding/json v1 call,
+		// which escapes &, < and > where v2 does not.
+		reposData, err := jsonv1.Marshal([]Repo{want})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := `{"Names":"md-repo-main","State":"running","Labels":"md.repos=` + base64.StdEncoding.EncodeToString(reposData) + `"}`
+		ct, err := unmarshalContainer(t.Context(), testClient(t), []byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ct.Repos) != 1 || ct.Repos[0].GitRoot != want.GitRoot || !slices.Equal(ct.Repos[0].Branches, want.Branches) {
+			t.Errorf("Repos = %+v, want [%+v]", ct.Repos, want)
 		}
 	})
 	t.Run("legacy_mounted_path_label", func(t *testing.T) {
