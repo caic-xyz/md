@@ -23,7 +23,7 @@ func ExampleContainer() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	client, err := md.New(ctx, slog.Default(), nil, os.Stdout)
+	client, err := md.New(ctx, slog.Default(), nil)
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		return

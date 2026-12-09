@@ -74,7 +74,7 @@ func newSmokeClient(t *testing.T, rt string) *Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := newClient(t.Context(), tmpHome, logger, runtimes[0], io.Discard)
+	client, err := newClient(t.Context(), tmpHome, logger, runtimes[0])
 	if err != nil {
 		t.Fatalf("newClient: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestCheckSmokePodmanStore(t *testing.T) {
 			fakeRuntimeEnv + "=1",
 			fakeRuntimeInfoEnv + "=false\n" + store,
 			fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
-		}), io.Discard)
+		}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -184,7 +184,7 @@ func TestCheckSmokePodmanStore(t *testing.T) {
 					fakeRuntimeEnv + "=1",
 					fakeRuntimeInfoEnv + "=" + tc.remote + "\n" + graphRoot,
 					fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
-				}), io.Discard)
+				}))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1661,6 +1661,9 @@ func TestSmokeSubmodules(t *testing.T) {
 			c := newSmokeClient(t, rt)
 			dir := t.TempDir()
 			if err := extractEmbeddedTreeTo("rsc/specialized", dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.ensureSSH(io.Discard); err != nil {
 				t.Fatal(err)
 			}
 			for _, name := range []string{"authorized_keys", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"} {

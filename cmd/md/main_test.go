@@ -33,6 +33,7 @@ import (
 
 	"github.com/caic-xyz/md"
 	"github.com/caic-xyz/md/containers"
+	"github.com/caic-xyz/md/containers/containerstest"
 	"github.com/caic-xyz/md/git"
 	"github.com/caic-xyz/md/internal/logtest"
 )
@@ -43,7 +44,10 @@ const (
 	fakeDiffSSHLogEnv      = "MD_TEST_FAKE_DIFF_SSH_LOG"
 	fakePruneRuntimeEnv    = "MD_TEST_FAKE_PRUNE_RUNTIME"
 	fakePruneRuntimeLogEnv = "MD_TEST_FAKE_PRUNE_RUNTIME_LOG"
-	fakeBuildxMissingEnv   = "MD_TEST_FAKE_BUILDX_MISSING"
+	// fakePruneStoreDirEnv names the directory holding each fake runtime's
+	// image store, <runtime>.json.
+	fakePruneStoreDirEnv = "MD_TEST_FAKE_PRUNE_STORE_DIR"
+	fakeBuildxMissingEnv = "MD_TEST_FAKE_BUILDX_MISSING"
 )
 
 func TestMain(m *testing.M) {
@@ -151,10 +155,33 @@ func TestCmdPrune(t *testing.T) {
 	t.Setenv(fakePruneRuntimeEnv, "1")
 	t.Setenv("DOCKER_BUILDKIT", "")
 	t.Setenv("PATH", dir)
+	// seed gives each runtime an unused specialized image and returns the
+	// store directory.
+	seed := func(t *testing.T) string {
+		storeDir := t.TempDir()
+		for _, runtimeName := range []string{"docker", "podman"} {
+			store := &containerstest.Store{}
+			store.Add(&containerstest.Image{ID: "sha256:unused", Tags: []string{"md-specialized-unused"}, Labels: map[string]string{"md.image_type": "specialized", "md.created_unix": "1"}})
+			if err := store.SaveFile(filepath.Join(storeDir, runtimeName+".json")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv(fakePruneStoreDirEnv, storeDir)
+		return storeDir
+	}
+	// remaining reports whether the runtime's store still holds the image.
+	remaining := func(t *testing.T, storeDir, runtimeName string) bool {
+		store, err := containerstest.LoadFile(filepath.Join(storeDir, runtimeName+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store.Image("md-specialized-unused") != nil
+	}
 	t.Run("valid", func(t *testing.T) {
 		t.Run("all_runtimes", func(t *testing.T) {
 			logPath := filepath.Join(t.TempDir(), "commands.log")
 			t.Setenv(fakePruneRuntimeLogEnv, logPath)
+			storeDir := seed(t)
 			if err := newApp(io.Discard).cmdPrune(t.Context(), nil); err != nil {
 				t.Fatal(err)
 			}
@@ -168,12 +195,16 @@ func TestCmdPrune(t *testing.T) {
 						t.Errorf("commands = %q, want %q", log, want)
 					}
 				}
+				if remaining(t, storeDir, runtimeName) {
+					t.Errorf("%s still holds md-specialized-unused", runtimeName)
+				}
 			}
 		})
 		t.Run("fallback_without_buildx", func(t *testing.T) {
 			logPath := filepath.Join(t.TempDir(), "commands.log")
 			t.Setenv(fakePruneRuntimeLogEnv, logPath)
 			t.Setenv(fakeBuildxMissingEnv, "1")
+			storeDir := seed(t)
 			if err := newApp(io.Discard).cmdPrune(t.Context(), nil); err != nil {
 				t.Fatal(err)
 			}
@@ -184,10 +215,14 @@ func TestCmdPrune(t *testing.T) {
 			if strings.Contains(string(log), "docker images") || !strings.Contains(string(log), "podman images") {
 				t.Fatalf("commands = %s, want prune to use only Podman", log)
 			}
+			if !remaining(t, storeDir, "docker") || remaining(t, storeDir, "podman") {
+				t.Errorf("remaining images: docker %t, podman %t; want only Podman pruned", remaining(t, storeDir, "docker"), remaining(t, storeDir, "podman"))
+			}
 		})
 	})
 	t.Run("error", func(t *testing.T) {
 		t.Setenv(fakePruneRuntimeLogEnv, filepath.Join(t.TempDir(), "commands.log"))
+		seed(t)
 		t.Run("explicit_docker_without_buildx", func(t *testing.T) {
 			t.Setenv(fakeBuildxMissingEnv, "1")
 			a := newApp(io.Discard)
@@ -220,7 +255,10 @@ func copyTestExecutable(src, dst string) error {
 	return errors.Join(copyErr, out.Close(), in.Close())
 }
 
+// runFakePruneRuntime answers buildx probes and serves every other command
+// from the image store of the runtime the test binary runs as.
 func runFakePruneRuntime(args []string) int {
+	runtimeName := strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
 	logPath := os.Getenv(fakePruneRuntimeLogEnv)
 	if logPath == "" {
 		_, _ = fmt.Fprintln(os.Stderr, "missing fake prune runtime log path")
@@ -231,7 +269,7 @@ func runFakePruneRuntime(args []string) int {
 		_, _ = fmt.Fprintf(os.Stderr, "opening fake prune runtime log: %v\n", err)
 		return 1
 	}
-	if _, err := fmt.Fprintln(log, strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe"), strings.Join(args, " ")); err != nil {
+	if _, err := fmt.Fprintln(log, runtimeName, strings.Join(args, " ")); err != nil {
 		_ = log.Close()
 		_, _ = fmt.Fprintf(os.Stderr, "writing fake prune runtime log: %v\n", err)
 		return 1
@@ -240,27 +278,18 @@ func runFakePruneRuntime(args []string) int {
 		_, _ = fmt.Fprintf(os.Stderr, "closing fake prune runtime log: %v\n", err)
 		return 1
 	}
-	switch args[0] {
-	case "buildx":
+	if args[0] == "buildx" {
 		if !slices.Equal(args, []string{"buildx", "version"}) || os.Getenv(fakeBuildxMissingEnv) == "1" {
 			return 1
 		}
-	case "images":
-		if slices.Contains(args, "dangling=false") {
-			_, _ = fmt.Fprintln(os.Stdout, "md-specialized-unused")
-		}
-	case "image":
-		if len(args) >= 2 && args[1] == "inspect" {
-			_, _ = fmt.Fprintln(os.Stdout, "specialized")
-			return 0
-		}
-		fallthrough
-	case "ps", "rmi", "builder":
-	default:
-		_, _ = fmt.Fprintf(os.Stderr, "unexpected fake prune runtime command: %s\n", strings.Join(args, " "))
+		return 0
+	}
+	storeDir := os.Getenv(fakePruneStoreDirEnv)
+	if storeDir == "" {
+		_, _ = fmt.Fprintln(os.Stderr, "missing fake prune runtime store directory")
 		return 1
 	}
-	return 0
+	return containerstest.RunFile(filepath.Join(storeDir, runtimeName+".json"), args, os.Stdout, os.Stderr)
 }
 
 func TestContainerFlags(t *testing.T) {

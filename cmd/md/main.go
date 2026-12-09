@@ -261,7 +261,7 @@ func (a *app) clientForRuntime(ctx context.Context, rt containers.Runtime) (*md.
 			return c, nil
 		}
 	}
-	c, err := md.New(ctx, a.logger, rt, os.Stdout)
+	c, err := md.New(ctx, a.logger, rt)
 	if err != nil {
 		return nil, err
 	}

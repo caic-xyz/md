@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/caic-xyz/md/containers"
+	"github.com/caic-xyz/md/containers/containerstest"
 	"github.com/caic-xyz/md/git"
 	"github.com/caic-xyz/md/internal/logtest"
 )
@@ -5621,10 +5622,12 @@ func TestFork(t *testing.T) {
 			t.Fatal(err)
 		}
 		logPath := filepath.Join(t.TempDir(), "runtime.log")
+		storePath := writeFakeRuntimeStore(t, &containerstest.Store{Images: []containerstest.Image{{ID: "sha256:snapshot", Tags: []string{"md-fork-md-source"}}}})
 		env := []string{
 			fakeRuntimeEnv + "=1",
 			fakeRuntimeLogEnv + "=" + logPath,
 			fakeRuntimeStateEnv + "=running",
+			fakeRuntimeStoreEnv + "=" + storePath,
 		}
 		logger := logtest.New(t)
 		client := &Client{Home: home, Logger: logger, Runtime: testRuntime(t, executable, logger, env), env: env}
@@ -5671,6 +5674,13 @@ func TestFork(t *testing.T) {
 			if !strings.Contains(string(logData), want) {
 				t.Errorf("runtime log missing %q:\n%s", want, logData)
 			}
+		}
+		store, err := containerstest.LoadFile(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if img := store.Image("md-fork-md-source"); img != nil {
+			t.Errorf("snapshot tag still names %s", img.ID)
 		}
 	})
 
@@ -6035,10 +6045,12 @@ func TestFork(t *testing.T) {
 					t.Fatal(err)
 				}
 				logPath := filepath.Join(t.TempDir(), "runtime.log")
+				storePath := writeFakeRuntimeStore(t, &containerstest.Store{Images: []containerstest.Image{{ID: "sha256:snapshot", Tags: []string{"md-fork-md-source"}}}})
 				logger := logtest.New(t)
 				env := []string{
 					fakeRuntimeEnv + "=1",
 					fakeRuntimeLogEnv + "=" + logPath,
+					fakeRuntimeStoreEnv + "=" + storePath,
 				}
 				ct := &Container{Client: &Client{
 					Logger:  logger,
@@ -6054,6 +6066,13 @@ func TestFork(t *testing.T) {
 				}
 				if got := strings.TrimSpace(string(logData)); got != tt.want {
 					t.Fatalf("runtime command = %q, want %q", got, tt.want)
+				}
+				store, err := containerstest.LoadFile(storePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if img := store.Image("md-fork-md-source"); img != nil {
+					t.Fatalf("snapshot tag still names %s", img.ID)
 				}
 			})
 		}

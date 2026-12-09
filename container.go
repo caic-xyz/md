@@ -1724,6 +1724,15 @@ func (c *Container) Launch(ctx context.Context, stdout, stderr io.Writer, opts *
 			return fmt.Errorf("validate mapped branches for %s: %w", c.Repos[i].GitRoot, err)
 		}
 	}
+	if err := Platform(opts.Platform).Resolve().Validate(); err != nil {
+		return err
+	}
+	if err := validateCacheMounts(opts.Caches); err != nil {
+		return err
+	}
+	if err := c.ensureSSH(stdout); err != nil {
+		return err
+	}
 
 	// Check if container already exists. Container names include both
 	// repo and branch, so collisions are rare (same repo+branch launched
@@ -1814,6 +1823,9 @@ func (c *Container) Revive(ctx context.Context, stdout, stderr io.Writer, opts *
 		if err := c.Repos[i].validateMappedBranchUpstreams(ctx, c.Logger); err != nil {
 			return fmt.Errorf("validate mapped branches for %s: %w", c.Repos[i].GitRoot, err)
 		}
+	}
+	if err := c.ensureSSH(stdout); err != nil {
+		return err
 	}
 
 	// Validate git remotes before starting. Each remote must either be
@@ -2707,6 +2719,9 @@ func (c *Container) Fork(ctx context.Context, stdout, stderr io.Writer, opts *Fo
 	}
 	preflight, err := preflightForkRepos(ctx, c.Logger, c.Repos, extraRepos, forkRepos)
 	if err != nil {
+		return nil, err
+	}
+	if err := c.ensureSSH(stdout); err != nil {
 		return nil, err
 	}
 
@@ -4828,15 +4843,9 @@ func (c *Container) refreshRuntimeFields(ctx context.Context) error {
 // builds it. Returns the immutable image ID so concurrent tag updates do not
 // affect the container launch. The caller must hold Client.lockBuild until the
 // runtime has created the container to prevent pruning between build and launch.
+// The caller has validated platform and caches.
 func (c *Container) ensureImageLocked(ctx context.Context, stdout, stderr io.Writer, baseImage, platform string, caches []CacheMount, quiet bool) (string, error) {
-	p := Platform(platform).Resolve()
-	if err := p.Validate(); err != nil {
-		return "", err
-	}
-	if err := validateCacheMounts(caches); err != nil {
-		return "", err
-	}
-	platform = p.String()
+	platform = Platform(platform).Resolve().String()
 	imageName := userImageName(baseImage, activeCacheKey(caches, c.Home), platform)
 	id, err := c.currentImageID(ctx, imageName, baseImage, platform, caches)
 	if err != nil {

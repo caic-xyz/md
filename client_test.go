@@ -13,8 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"iter"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/caic-xyz/md/containers"
+	"github.com/caic-xyz/md/containers/containerstest"
 	"github.com/caic-xyz/md/internal/logtest"
 )
 
@@ -37,7 +38,7 @@ const (
 	fakeRuntimeErrorEnv     = "MD_TEST_FAKE_RUNTIME_ERROR"
 	fakeRuntimeInfoEnv      = "MD_TEST_FAKE_RUNTIME_INFO"
 	fakeRuntimeStateEnv     = "MD_TEST_FAKE_RUNTIME_STATE"
-	fakeRuntimeLocalBaseEnv = "MD_TEST_FAKE_RUNTIME_LOCAL_BASE"
+	fakeRuntimeStoreEnv     = "MD_TEST_FAKE_RUNTIME_STORE"
 	fakeRuntimeLogEnv       = "MD_TEST_FAKE_RUNTIME_LOG"
 	fakeGitDiffFailureEnv   = "MD_TEST_FAKE_GIT_DIFF_FAILURE"
 	fakeGitExecutableEnv    = "MD_TEST_FAKE_GIT_EXECUTABLE"
@@ -85,6 +86,10 @@ func testRuntime(t testing.TB, name string, logger *slog.Logger, env []string) c
 	}
 	kind := containers.RuntimeName(strings.TrimSuffix(filepath.Base(name), ".exe"))
 	env = append(slices.Clone(env), "DOCKER_BUILDKIT=1")
+	// Each fake runtime keeps its own image store unless the test seeded one.
+	if os.Getenv(fakeRuntimeStoreEnv) == "" && !slices.ContainsFunc(env, func(e string) bool { return strings.HasPrefix(e, fakeRuntimeStoreEnv+"=") }) {
+		env = append(env, fakeRuntimeStoreEnv+"="+filepath.Join(t.TempDir(), "store.json"))
+	}
 	runtimes, err := containers.Discover(t.Context(), logger, containers.DiscoverOptions{
 		Name: kind, Executable: name, Env: env,
 	})
@@ -123,7 +128,7 @@ func TestMain(m *testing.M) {
 		os.Exit(runRealSSH(os.Args[1:]))
 	}
 	if os.Getenv(fakeRuntimeEnv) == "1" {
-		os.Exit(runFakeRuntime(os.Args[1:], os.Getenv(fakeRuntimeLogEnv), os.Getenv(fakeRuntimeLocalBaseEnv) == "1", os.Getenv(fakeRuntimeStateEnv), os.Getenv(fakeRuntimeErrorEnv)))
+		os.Exit(runFakeRuntime(os.Args[1:], os.Getenv(fakeRuntimeLogEnv), os.Getenv(fakeRuntimeStoreEnv), os.Getenv(fakeRuntimeStateEnv), os.Getenv(fakeRuntimeErrorEnv)))
 	}
 
 	exe, err := os.Executable()
@@ -247,7 +252,7 @@ func TestNew(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Setenv("DOCKER_BUILDKIT", tc.buildkit)
-				c, err := New(t.Context(), logtest.New(t), nil, io.Discard)
+				c, err := New(t.Context(), logtest.New(t), nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -260,7 +265,7 @@ func TestNew(t *testing.T) {
 	t.Run("error", func(t *testing.T) {
 		//nolint:paralleltest // Parent calls t.Setenv.
 		t.Run("nil_logger", func(t *testing.T) {
-			if _, err := New(t.Context(), nil, nil, io.Discard); err == nil {
+			if _, err := New(t.Context(), nil, nil); err == nil {
 				t.Fatal("expected error for nil logger")
 			}
 		})
@@ -268,7 +273,7 @@ func TestNew(t *testing.T) {
 			t.Setenv("DOCKER_BUILDKIT", "")
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if _, err := New(ctx, logtest.New(t), nil, io.Discard); !errors.Is(err, context.Canceled) {
+			if _, err := New(ctx, logtest.New(t), nil); !errors.Is(err, context.Canceled) {
 				t.Fatalf("New error = %v, want context.Canceled", err)
 			}
 		})
@@ -446,7 +451,7 @@ func TestClient(t *testing.T) {
 		t.Parallel()
 		home := t.TempDir()
 		logger := logtest.New(t)
-		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
+		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil))
 		if err != nil {
 			t.Fatalf("newClient: %v", err)
 		}
@@ -516,7 +521,7 @@ func TestClient(t *testing.T) {
 		t.Parallel()
 		home := t.TempDir()
 		logger := logtest.New(t)
-		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
+		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil))
 		if err != nil {
 			t.Fatalf("newClient: %v", err)
 		}
@@ -574,7 +579,7 @@ func TestClient(t *testing.T) {
 		t.Parallel()
 		home := t.TempDir()
 		logger := logtest.New(t)
-		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
+		c, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil))
 		if err != nil {
 			t.Fatalf("newClient: %v", err)
 		}
@@ -641,11 +646,11 @@ func TestClient(t *testing.T) {
 		// Two clients sharing a config directory stand in for two md processes.
 		home := t.TempDir()
 		logger := logtest.New(t)
-		holder, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
+		holder, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil))
 		if err != nil {
 			t.Fatal(err)
 		}
-		waiter, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil), io.Discard)
+		waiter, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -667,6 +672,63 @@ func TestClient(t *testing.T) {
 		}
 		waiter.unlockBuild(t.Context())
 	})
+	t.Run("BuildImage", func(t *testing.T) {
+		t.Parallel()
+		t.Run("build_lock_scope", func(t *testing.T) {
+			t.Parallel()
+			// Two clients sharing a config directory stand in for two md processes.
+			home := t.TempDir()
+			logger := logtest.New(t)
+			rt := &buildImageRuntime{
+				FakeRuntime: &containerstest.FakeRuntime{},
+				building:    make(chan struct{}),
+				pruning:     make(chan struct{}),
+				release:     make(chan struct{}),
+			}
+			builder, err := newClient(t.Context(), home, logger, rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			buildDone := make(chan error, 1)
+			go func() {
+				buildDone <- builder.BuildImage(t.Context(), io.Discard, io.Discard, PlatformDefault)
+			}()
+			select {
+			case <-rt.building:
+			case err := <-buildDone:
+				t.Fatalf("BuildImage did not reach the image build: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			t.Cleanup(cancel)
+			if err := other.lockBuild(ctx, io.Discard, false); err != nil {
+				t.Fatalf("lockBuild during image build: %v", err)
+			}
+			other.unlockBuild(t.Context())
+			rt.release <- struct{}{}
+			select {
+			case <-rt.pruning:
+			case err := <-buildDone:
+				t.Fatalf("BuildImage did not reach the builder cache prune: %v", err)
+			}
+			ctx, cancel = context.WithTimeout(t.Context(), 100*time.Millisecond)
+			t.Cleanup(cancel)
+			if err := other.lockBuild(ctx, io.Discard, false); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("lockBuild during builder cache prune = %v, want %v", err, context.DeadlineExceeded)
+			}
+			rt.release <- struct{}{}
+			if err := <-buildDone; err != nil {
+				t.Fatal(err)
+			}
+			if err := other.lockBuild(t.Context(), io.Discard, false); err != nil {
+				t.Fatalf("lockBuild after BuildImage: %v", err)
+			}
+			other.unlockBuild(t.Context())
+		})
+	})
 	t.Run("PruneImages", func(t *testing.T) {
 		t.Parallel()
 		t.Run("untagged", func(t *testing.T) {
@@ -677,23 +739,58 @@ func TestClient(t *testing.T) {
 			// earlier md-user pull, which has no md.image_type label.
 			// sha256:recent was just built, so another process may be about to
 			// create a container from it.
-			rt := &danglingImageRuntime{
-				tagged: "md-specialized-current",
-				dangling: map[string]string{
-					"label=md.image_type": "sha256:old\nsha256:snapshot\nsha256:inuse\nsha256:recent",
-					"label=org.opencontainers.image.source=" + mdSourceURL: "sha256:base\nsha256:old",
-				},
-				imageTypes: map[string]string{
-					"md-specialized-current": imageTypeSpecialized,
-					"sha256:inuse":           imageTypeSpecialized,
-					"sha256:old":             imageTypeSpecialized,
-					"sha256:recent":          imageTypeSpecialized,
-					"sha256:snapshot":        imageTypeForkSnapshot,
-				},
-				inUse:  "sha256:inuse",
-				recent: "sha256:recent",
+			specialized := func(id string, tags ...string) *containerstest.Image {
+				return &containerstest.Image{ID: id, Tags: tags, Labels: map[string]string{"md.image_type": imageTypeSpecialized, createdLabel: "1"}}
 			}
-			c, err := newClient(t.Context(), t.TempDir(), logtest.New(t), rt, io.Discard)
+			rt := &pruneInspectRuntime{FakeRuntime: &containerstest.FakeRuntime{}}
+			rt.Add(specialized("sha256:current", "md-specialized-current"))
+			old := specialized("sha256:old")
+			old.Labels["org.opencontainers.image.source"] = mdSourceURL
+			rt.Add(old)
+			rt.Add(&containerstest.Image{ID: "sha256:snapshot", Labels: map[string]string{"md.image_type": imageTypeForkSnapshot, createdLabel: "1"}})
+			rt.Add(specialized("sha256:inuse"))
+			recent := specialized("sha256:recent")
+			recent.Labels[createdLabel] = strconv.FormatInt(time.Now().Unix(), 10)
+			rt.Add(recent)
+			rt.Add(&containerstest.Image{ID: "sha256:base", Labels: map[string]string{"org.opencontainers.image.source": mdSourceURL}})
+			rt.Add(&containerstest.Image{ID: "sha256:unrelated", Tags: []string{"debian:stable"}})
+			rt.Store.Containers = []containerstest.Container{{ID: "ctr-inuse", Name: "md-inuse", ImageID: "sha256:inuse", State: "exited"}}
+			c, err := newClient(t.Context(), t.TempDir(), logtest.New(t), rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stdout strings.Builder
+			removed, err := c.PruneImages(t.Context(), &stdout, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{"md-specialized-current", "sha256:base", "sha256:old", "sha256:snapshot"}; !slices.Equal(removed, want) {
+				t.Errorf("removed = %v, want %v", removed, want)
+			}
+			// Each image is removed once: a second rmi would fail and warn.
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want no warnings", stdout.String())
+			}
+			remaining := make([]string, 0, len(rt.Store.Images))
+			for _, img := range rt.Store.Images {
+				remaining = append(remaining, img.ID)
+			}
+			if want := []string{"sha256:inuse", "sha256:recent", "sha256:unrelated"}; !slices.Equal(remaining, want) {
+				t.Errorf("remaining images = %v, want %v", remaining, want)
+			}
+			if rt.inspections != 1 {
+				t.Errorf("image inspections = %d, want one for all candidates", rt.inspections)
+			}
+		})
+		t.Run("vanished", func(t *testing.T) {
+			t.Parallel()
+			// Another process removes sha256:gone between the listing and the
+			// inspection; the other candidates are still pruned.
+			rt := &pruneInspectRuntime{FakeRuntime: &containerstest.FakeRuntime{}, vanish: "sha256:gone"}
+			for _, id := range []string{"sha256:first", "sha256:gone", "sha256:last"} {
+				rt.Add(&containerstest.Image{ID: id, Labels: map[string]string{"md.image_type": imageTypeSpecialized, createdLabel: "1"}})
+			}
+			c, err := newClient(t.Context(), t.TempDir(), logtest.New(t), rt)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -701,11 +798,56 @@ func TestClient(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if want := []string{"md-specialized-current", "sha256:base", "sha256:old", "sha256:snapshot"}; !slices.Equal(removed, want) {
+			if want := []string{"sha256:first", "sha256:last"}; !slices.Equal(removed, want) {
 				t.Errorf("removed = %v, want %v", removed, want)
 			}
-			if want := []string{"md-specialized-current", "sha256:old", "sha256:snapshot", "sha256:base"}; !slices.Equal(rt.removed, want) {
-				t.Errorf("rmi = %v, want %v", rt.removed, want)
+			if rt.inspections != 1 {
+				t.Errorf("image inspections = %d, want 1", rt.inspections)
+			}
+		})
+		t.Run("vanished_container", func(t *testing.T) {
+			t.Parallel()
+			// Another process removes ctr-gone between the container listing
+			// and its inspection; its image is no longer in use.
+			rt := &pruneInspectRuntime{FakeRuntime: &containerstest.FakeRuntime{}, vanishContainer: "ctr-gone"}
+			for _, id := range []string{"sha256:free", "sha256:inuse"} {
+				rt.Add(&containerstest.Image{ID: id, Labels: map[string]string{"md.image_type": imageTypeSpecialized, createdLabel: "1"}})
+			}
+			rt.Store.Containers = []containerstest.Container{
+				{ID: "ctr-gone", Name: "md-gone", ImageID: "sha256:free", State: "exited"},
+				{ID: "ctr-inuse", Name: "md-inuse", ImageID: "sha256:inuse", State: "exited"},
+			}
+			c, err := newClient(t.Context(), t.TempDir(), logtest.New(t), rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			removed, err := c.PruneImages(t.Context(), io.Discard, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{"sha256:free"}; !slices.Equal(removed, want) {
+				t.Errorf("removed = %v, want %v", removed, want)
+			}
+			if rt.Store.Image("sha256:inuse") == nil {
+				t.Error("image of a remaining container removed")
+			}
+		})
+		t.Run("inspect_error", func(t *testing.T) {
+			t.Parallel()
+			// An inspection that reports no image is a runtime failure, not
+			// an empty prune.
+			rt := &pruneInspectRuntime{FakeRuntime: &containerstest.FakeRuntime{}, inspectErr: errors.New("daemon unreachable")}
+			rt.Add(&containerstest.Image{ID: "sha256:old", Labels: map[string]string{"md.image_type": imageTypeSpecialized, createdLabel: "1"}})
+			c, err := newClient(t.Context(), t.TempDir(), logtest.New(t), rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			removed, err := c.PruneImages(t.Context(), io.Discard, io.Discard)
+			if !errors.Is(err, rt.inspectErr) || removed != nil {
+				t.Fatalf("PruneImages = %v, %v; want inspection error", removed, err)
+			}
+			if rt.Store.Image("sha256:old") == nil {
+				t.Error("image removed despite the failed inspection")
 			}
 		})
 		for _, operation := range []string{"Fork", "Launch"} {
@@ -713,9 +855,7 @@ func TestClient(t *testing.T) {
 				t.Parallel()
 				const baseImage = "local/launch-test:v1"
 				name := userImageName(baseImage, activeCacheKey(nil, ""), PlatformLinuxAMD64.String())
-				c, original := newImageDecisionTestClient(t, name, baseImage)
-				original.localBase = true
-				original.baseDigest = original.baseID
+				c, original := newImageDecisionTestClient(t, name, testBaseImage(baseImage, true))
 				rt := &launchPruneRuntime{
 					imageDecisionRuntime: original,
 					entered:              make(chan struct{}),
@@ -773,17 +913,109 @@ func TestClient(t *testing.T) {
 				if err := <-pruneDone; err != nil {
 					t.Fatal(err)
 				}
-				if !original.missing {
+				if original.Store.Image(name) != nil {
 					t.Fatal("pruning did not resume after failed container creation")
 				}
 			})
 		}
 	})
+	t.Run("ensureSSH", func(t *testing.T) {
+		t.Parallel()
+		t.Run("retry", func(t *testing.T) {
+			t.Parallel()
+			c, _ := newImageDecisionTestClient(t, "", testBaseImage("local/ssh-test:v1", true))
+			// A file where ~/.ssh belongs makes setup fail.
+			sshDir := filepath.Join(c.Home, ".ssh")
+			if err := os.WriteFile(sshDir, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.ensureSSH(io.Discard); err == nil {
+				t.Fatal("ensureSSH succeeded with ~/.ssh as a file")
+			}
+			if err := os.Remove(sshDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.ensureSSH(io.Discard); err != nil {
+				t.Fatalf("ensureSSH after the failure was fixed: %v", err)
+			}
+			if _, err := os.Stat(c.UserKeyPath); err != nil {
+				t.Fatal(err)
+			}
+		})
+		t.Run("lazy", func(t *testing.T) {
+			t.Parallel()
+			const baseImage = "local/ssh-test:v1"
+			c, _ := newImageDecisionTestClient(t, "", testBaseImage(baseImage, true))
+			homeFiles := func() []string {
+				var files []string
+				err := filepath.WalkDir(c.Home, func(p string, d os.DirEntry, err error) error {
+					if err != nil {
+						return err
+					}
+					if !d.IsDir() {
+						rel, err := filepath.Rel(c.Home, p)
+						files = append(files, filepath.ToSlash(rel))
+						return err
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return files
+			}
+			if _, err := c.List(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.PruneImages(t.Context(), io.Discard, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := homeFiles(), []string{".config/md/build.lock"}; !slices.Equal(got, want) {
+				t.Fatalf("files after New, List, and PruneImages = %v, want %v", got, want)
+			}
+			// Invalid input fails before creating SSH material.
+			if _, err := c.Warmup(t.Context(), io.Discard, io.Discard, &WarmupOpts{BaseImage: baseImage, Platform: "linux/s390x"}); err == nil || !strings.Contains(err.Error(), "s390x") {
+				t.Fatalf("Warmup = %v, want unsupported platform error", err)
+			}
+			ct, err := c.Container()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ct.Launch(t.Context(), io.Discard, io.Discard, &StartOpts{BaseImage: baseImage, Caches: []CacheMount{{Name: "Bad"}}}); err == nil || !strings.Contains(err.Error(), "is invalid") {
+				t.Fatalf("Launch = %v, want invalid cache name error", err)
+			}
+			if got, want := homeFiles(), []string{".config/md/build.lock"}; !slices.Equal(got, want) {
+				t.Fatalf("files after invalid Warmup and Launch = %v, want %v", got, want)
+			}
+			var stdout strings.Builder
+			if _, err := c.Warmup(t.Context(), &stdout, io.Discard, &WarmupOpts{BaseImage: baseImage, Platform: PlatformLinuxAMD64.String(), Quiet: true}); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{
+				".config/md/authorized_keys",
+				".config/md/build.lock",
+				".config/md/ssh_host_ed25519_key",
+				".config/md/ssh_host_ed25519_key.pub",
+				".ssh/config",
+				".ssh/md",
+				".ssh/md.pub",
+			}
+			if got := homeFiles(); !slices.Equal(got, want) {
+				t.Fatalf("files after Warmup = %v, want %v", got, want)
+			}
+			if info, err := os.Stat(filepath.Join(c.Home, ".ssh", "config.d")); err != nil || !info.IsDir() {
+				t.Fatalf("~/.ssh/config.d after Warmup: %v", err)
+			}
+			if n := strings.Count(stdout.String(), "- Generating "); n != 2 {
+				t.Errorf("Warmup reported %d generated keys, want 2:\n%s", n, stdout.String())
+			}
+		})
+	})
 	t.Run("Warmup", func(t *testing.T) {
 		t.Parallel()
 		t.Run("server_info_error", func(t *testing.T) {
 			t.Parallel()
-			c, rt := newImageDecisionTestClient(t, "md-specialized-test", "base")
+			c, rt := newImageDecisionTestClient(t, "md-specialized-test", testBaseImage("base", false))
 			rt.infoErr = errors.New("server offline")
 			built, err := c.Warmup(t.Context(), io.Discard, io.Discard, &WarmupOpts{BaseImage: "base"})
 			if err == nil || !strings.Contains(err.Error(), "server offline") || built || rt.builds != 0 {
@@ -794,10 +1026,11 @@ func TestClient(t *testing.T) {
 		t.Run("remote_update_during_cached_digest", func(t *testing.T) {
 			t.Parallel()
 			const baseImage = "ghcr.io/caic-xyz/md-user:latest"
-			c, rt := newImageDecisionTestClient(t, "", baseImage)
+			name := userImageName(baseImage, activeCacheKey(nil, ""), PlatformLinuxAMD64.String())
+			c, rt := newImageDecisionTestClient(t, name, testBaseImage(baseImage, false))
 			c.DigestCacheTTL = 6 * time.Hour
 			c.digestCache = make(map[string]remoteDigestEntry)
-			rt.storedManifest = "sha256:old"
+			rt.Store.Image(name).Labels["md.base_manifest_digest"] = "sha256:old"
 			rt.remoteManifest = "sha256:old"
 			opts := WarmupOpts{BaseImage: baseImage, Platform: PlatformLinuxAMD64.String(), Quiet: true}
 			if built, err := c.Warmup(t.Context(), io.Discard, io.Discard, &opts); err != nil || built {
@@ -811,8 +1044,8 @@ func TestClient(t *testing.T) {
 			if built, err := c.Warmup(t.Context(), io.Discard, io.Discard, &opts); err != nil || !built {
 				t.Fatalf("forced Warmup = %t, %v; want rebuilt image", built, err)
 			}
-			if rt.storedManifest != "sha256:new" {
-				t.Fatalf("built manifest = %q, want updated registry digest", rt.storedManifest)
+			if got := rt.Store.Image(name).Labels["md.base_manifest_digest"]; got != "sha256:new" {
+				t.Fatalf("built manifest = %q, want updated registry digest", got)
 			}
 			opts.Force = false
 			for range 2 {
@@ -833,24 +1066,27 @@ func TestClient(t *testing.T) {
 				t.Parallel()
 				const baseImage = "local/warmup-test:v1"
 				name := userImageName(baseImage, activeCacheKey(nil, ""), PlatformLinuxAMD64.String())
-				c, rt := newImageDecisionTestClient(t, name, baseImage)
-				rt.localBase = true
-				rt.baseDigest = rt.baseID
+				c, rt := newImageDecisionTestClient(t, name, testBaseImage(baseImage, true))
 				opts := &WarmupOpts{BaseImage: baseImage, Platform: PlatformLinuxAMD64.String(), Quiet: true}
 				if built, err := c.Warmup(t.Context(), io.Discard, io.Discard, opts); err != nil || built {
 					t.Fatalf("initial Warmup = %t, %v; want current image", built, err)
 				}
 				switch change {
 				case "deleted":
-					rt.missing = true
+					if _, err := rt.Run(t.Context(), "", "rmi", name); err != nil {
+						t.Fatal(err)
+					}
 				case "pruned":
 					removed, err := c.PruneImages(t.Context(), io.Discard, io.Discard)
 					if err != nil || !slices.Equal(removed, []string{name}) {
 						t.Fatalf("PruneImages = %v, %v; want image removed", removed, err)
 					}
 				case "retagged":
-					rt.imageID = "sha256:replacement"
-					rt.contextSHA = "stale-context"
+					replacement := *rt.Store.Image(name)
+					replacement.ID = "sha256:replacement"
+					replacement.Labels = maps.Clone(replacement.Labels)
+					replacement.Labels["md.context_sha"] = "stale-context"
+					rt.Add(&replacement)
 				}
 				if built, err := c.Warmup(t.Context(), io.Discard, io.Discard, opts); err != nil || !built {
 					t.Fatalf("Warmup after %s = %t, %v; want rebuild", change, built, err)
@@ -866,9 +1102,7 @@ func TestClient(t *testing.T) {
 
 		const baseImage = "local/warmup-test:v1"
 		imageName := userImageName(baseImage, activeCacheKey(nil, ""), PlatformLinuxAMD64.String())
-		c, rt := newImageDecisionTestClient(t, imageName, baseImage)
-		rt.localBase = true
-		rt.baseDigest = rt.baseID
+		c, rt := newImageDecisionTestClient(t, imageName, testBaseImage(baseImage, true))
 		for _, tc := range []struct {
 			name       string
 			opts       WarmupOpts
@@ -922,6 +1156,9 @@ func TestBuildSpecializedImage(t *testing.T) { //nolint:tparallel // fakeRuntime
 		home := t.TempDir()
 		logPath := filepath.Join(home, "runtime.log")
 		c := newTestClient(t, home, fakeRuntime(t, logPath, true))
+		if err := c.ensureSSH(io.Discard); err != nil {
+			t.Fatal(err)
+		}
 		var stdout strings.Builder
 		var stderr strings.Builder
 
@@ -984,31 +1221,68 @@ func TestBuildSpecializedImage(t *testing.T) { //nolint:tparallel // fakeRuntime
 		}
 	})
 
-	t.Run("untags_stale_specialized_image_after_base_pull_changes", func(t *testing.T) {
+	t.Run("replaced_images", func(t *testing.T) {
 		t.Parallel()
 		const (
 			imageName = "md-specialized-test"
 			baseImage = "ghcr.io/caic-xyz/md-user:latest"
 		)
-		c, rt := newImageDecisionTestClient(t, imageName, baseImage)
-		rt.baseID = "sha256:old-base"
-		rt.baseDigest = "ghcr.io/caic-xyz/md-user@sha256:old-base"
-		rt.pulledBaseID = "sha256:new-base"
-		rt.pulledBaseDigest = "ghcr.io/caic-xyz/md-user@sha256:new-base"
-		rt.remoteManifest = "sha256:new-manifest"
+		// A pull moves the base tag to sha256:new-base and the build moves
+		// imageName from sha256:specialized to sha256:rebuilt.
+		tests := []struct {
+			name string
+			// release, when set, is a second tag on the old base.
+			release string
+			// container, when set, is the ID of an image a container uses.
+			container string
+			want      []string
+		}{
+			{name: "removed", want: []string{"sha256:new-base", "sha256:rebuilt"}},
+			{name: "base_tagged", release: "ghcr.io/caic-xyz/md-user:v0.22.1", want: []string{"sha256:new-base", "sha256:old-base", "sha256:rebuilt"}},
+			{name: "base_in_use", container: "sha256:old-base", want: []string{"sha256:new-base", "sha256:old-base", "sha256:rebuilt"}},
+		}
+		// Docker's untag of the stale specialized tag already deletes an
+		// unused image; Podman's keeps it for the build to remove.
+		for _, kind := range []containers.RuntimeName{containers.RuntimeDocker, containers.RuntimePodman} {
+			for _, tt := range tests {
+				t.Run(string(kind)+"/"+tt.name, func(t *testing.T) {
+					t.Parallel()
+					base := &containerstest.Image{ID: "sha256:old-base", Tags: []string{baseImage}, RepoDigests: []string{"ghcr.io/caic-xyz/md-user@sha256:old-base"}, Architecture: "amd64"}
+					if tt.release != "" {
+						base.Tags = append(base.Tags, tt.release)
+					}
+					c, rt := newImageDecisionTestClient(t, imageName, base)
+					rt.Kind = kind
+					if tt.container != "" {
+						rt.Store.Containers = []containerstest.Container{{ID: "ctr", Name: "md-ctr", ImageID: tt.container, State: "exited"}}
+					}
+					rt.buildID = "sha256:rebuilt"
+					rt.pulledBaseID = "sha256:new-base"
+					rt.pulledBaseDigest = "ghcr.io/caic-xyz/md-user@sha256:new-base"
+					rt.remoteManifest = "sha256:new-manifest"
 
-		imageID, err := c.buildSpecializedImage(t.Context(), io.Discard, io.Discard, imageName, baseImage, PlatformLinuxAMD64.String(), nil, nil, true, false)
-		if err != nil {
-			t.Fatalf("buildSpecializedImage: %v", err)
-		}
-		if imageID != "sha256:specialized" {
-			t.Fatalf("imageID = %q, want sha256:specialized", imageID)
-		}
-		if !slices.Equal(rt.untagged, []string{imageName}) {
-			t.Fatalf("untagged = %v, want [%s]", rt.untagged, imageName)
-		}
-		if rt.builds != 1 {
-			t.Fatalf("builds = %d, want 1", rt.builds)
+					imageID, err := c.buildSpecializedImage(t.Context(), io.Discard, io.Discard, imageName, baseImage, PlatformLinuxAMD64.String(), nil, nil, true, false)
+					if err != nil {
+						t.Fatalf("buildSpecializedImage: %v", err)
+					}
+					if imageID != "sha256:rebuilt" {
+						t.Fatalf("imageID = %q, want sha256:rebuilt", imageID)
+					}
+					remaining := make([]string, 0, len(rt.Store.Images))
+					for _, img := range rt.Store.Images {
+						remaining = append(remaining, img.ID)
+					}
+					slices.Sort(remaining)
+					if !slices.Equal(remaining, tt.want) {
+						t.Errorf("remaining images = %v, want %v", remaining, tt.want)
+					}
+					if tt.release != "" {
+						if img := rt.Store.Image(tt.release); img == nil || img.ID != "sha256:old-base" {
+							t.Errorf("%s = %v, want sha256:old-base", tt.release, img)
+						}
+					}
+				})
+			}
 		}
 	})
 	t.Run("removes_stale_tag_if_harness_install_fails_after_base_pull", func(t *testing.T) {
@@ -1017,9 +1291,7 @@ func TestBuildSpecializedImage(t *testing.T) { //nolint:tparallel // fakeRuntime
 			imageName = "md-specialized-test"
 			baseImage = "ghcr.io/caic-xyz/md-user:latest"
 		)
-		c, rt := newImageDecisionTestClient(t, imageName, baseImage)
-		rt.baseID = "sha256:old-base"
-		rt.baseDigest = "ghcr.io/caic-xyz/md-user@sha256:old-base"
+		c, rt := newImageDecisionTestClient(t, imageName, &containerstest.Image{ID: "sha256:old-base", Tags: []string{baseImage}, RepoDigests: []string{"ghcr.io/caic-xyz/md-user@sha256:old-base"}, Architecture: "amd64"})
 		rt.pulledBaseID = "sha256:new-base"
 		rt.pulledBaseDigest = "ghcr.io/caic-xyz/md-user@sha256:new-base"
 		rt.buildErr = errors.New("harness install failed")
@@ -1027,8 +1299,45 @@ func TestBuildSpecializedImage(t *testing.T) { //nolint:tparallel // fakeRuntime
 		if err == nil {
 			t.Fatal("build succeeded, want harness install failure")
 		}
-		if !slices.Equal(rt.untagged, []string{imageName}) {
-			t.Errorf("untagged = %v, want stale tag removed", rt.untagged)
+		if img := rt.Store.Image(imageName); img != nil {
+			t.Errorf("%s still names %s, want stale tag removed", imageName, img.ID)
+		}
+	})
+}
+
+func TestSameImageID(t *testing.T) {
+	t.Parallel()
+	const hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
+		for _, tt := range []struct {
+			name, full, listed string
+		}{
+			{"docker_full", "sha256:" + hex, "sha256:" + hex},
+			{"docker_short", "sha256:" + hex, hex[:12]},
+			{"docker_prefixed_short", "sha256:" + hex, "sha256:" + hex[:12]},
+			{"podman_full", hex, hex},
+			{"podman_short", hex, hex[:12]},
+			{"podman_inspect_docker_listing", hex, "sha256:" + hex},
+		} {
+			if !sameImageID(tt.full, tt.listed) {
+				t.Errorf("%s: sameImageID(%q, %q) = false, want true", tt.name, tt.full, tt.listed)
+			}
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		t.Parallel()
+		for _, tt := range []struct {
+			name, full, listed string
+		}{
+			{"empty", "sha256:" + hex, ""},
+			{"empty_prefixed", "sha256:" + hex, "sha256:"},
+			{"other", "sha256:" + hex, "fedcba987654"},
+			{"longer", hex[:12], hex},
+		} {
+			if sameImageID(tt.full, tt.listed) {
+				t.Errorf("%s: sameImageID(%q, %q) = true, want false", tt.name, tt.full, tt.listed)
+			}
 		}
 	})
 }
@@ -1045,7 +1354,6 @@ func TestCurrentImageID(t *testing.T) {
 		storedManifest  string
 		remoteManifest  string
 		wantNeeded      bool
-		wantUntagged    bool
 		wantRemoteCalls int
 	}{
 		{
@@ -1066,9 +1374,8 @@ func TestCurrentImageID(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			c, rt := newImageDecisionTestClient(t, imageName, baseImage)
-			rt.localBase = tt.localBase
-			rt.storedManifest = tt.storedManifest
+			c, rt := newImageDecisionTestClient(t, imageName, testBaseImage(baseImage, tt.localBase))
+			rt.Store.Image(imageName).Labels["md.base_manifest_digest"] = tt.storedManifest
 			rt.remoteManifest = tt.remoteManifest
 
 			got, err := c.currentImageID(t.Context(), imageName, baseImage, PlatformLinuxAMD64.String(), nil)
@@ -1078,8 +1385,9 @@ func TestCurrentImageID(t *testing.T) {
 			if (got == "") != tt.wantNeeded {
 				t.Fatalf("currentImageID() = %q, want rebuild needed %t", got, tt.wantNeeded)
 			}
-			if got := len(rt.untagged) > 0; got != tt.wantUntagged {
-				t.Fatalf("untagged = %v, want untagged %t", rt.untagged, tt.wantUntagged)
+			// Reporting a stale image leaves its tag for the rebuild to move.
+			if img := rt.Store.Image(imageName); img == nil || img.ID != "sha256:specialized" {
+				t.Fatalf("%s = %v, want sha256:specialized still tagged", imageName, img)
 			}
 			if rt.remoteManifestCalls != tt.wantRemoteCalls {
 				t.Fatalf("remote manifest calls = %d, want %d", rt.remoteManifestCalls, tt.wantRemoteCalls)
@@ -1094,9 +1402,7 @@ func TestEnsureImageLocked(t *testing.T) {
 		t.Parallel()
 		const baseImage = "local/launch-test:v1"
 		name := userImageName(baseImage, activeCacheKey(nil, ""), PlatformLinuxAMD64.String())
-		c, original := newImageDecisionTestClient(t, name, baseImage)
-		original.localBase = true
-		original.baseDigest = original.baseID
+		c, original := newImageDecisionTestClient(t, name, testBaseImage(baseImage, true))
 		rt := &retagRuntime{imageDecisionRuntime: original}
 		c.Runtime = rt
 		ct := &Container{Client: c}
@@ -1115,9 +1421,7 @@ func TestEnsureImageLocked(t *testing.T) {
 			t.Parallel()
 			const baseImage = "local/launch-test:v1"
 			name := userImageName(baseImage, activeCacheKey(nil, ""), PlatformLinuxAMD64.String())
-			c, rt := newImageDecisionTestClient(t, name, baseImage)
-			rt.localBase = true
-			rt.baseDigest = rt.baseID
+			c, rt := newImageDecisionTestClient(t, name, testBaseImage(baseImage, true))
 			if built, err := c.Warmup(t.Context(), io.Discard, io.Discard, &WarmupOpts{BaseImage: baseImage, Platform: PlatformLinuxAMD64.String()}); err != nil || built {
 				t.Fatalf("Warmup = %t, %v; want current image", built, err)
 			}
@@ -1126,7 +1430,9 @@ func TestEnsureImageLocked(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else if change != "current" {
-				rt.missing = true
+				if _, err := rt.Run(t.Context(), "", "rmi", name); err != nil {
+					t.Fatal(err)
+				}
 			}
 			ct := &Container{Client: c}
 			c.buildMu.Lock()
@@ -1220,11 +1526,7 @@ func TestContainerAuthKeyOrdering(t *testing.T) { //nolint:paralleltest // repla
 			var events []string
 			http.DefaultTransport = &authKeyTransport{events: &events}
 			const baseImage = "local/auth-test:v1"
-			name := userImageName(baseImage, activeCacheKey(nil, ""), PlatformLinuxAMD64.String())
-			c, original := newImageDecisionTestClient(t, name, baseImage)
-			original.localBase = true
-			original.missing = true
-			original.baseDigest = original.baseID
+			c, original := newImageDecisionTestClient(t, "", testBaseImage(baseImage, true))
 			paused := &launchPruneRuntime{
 				imageDecisionRuntime: original,
 				entered:              make(chan struct{}),
@@ -1265,7 +1567,8 @@ func TestContainerAuthKeyOrdering(t *testing.T) { //nolint:paralleltest // repla
 	}
 }
 
-// retagRuntime replaces the image tag immediately after its ID is resolved.
+// retagRuntime moves the image tag to another image immediately after the tag
+// first resolves to an ID.
 type retagRuntime struct {
 	*imageDecisionRuntime
 
@@ -1273,76 +1576,96 @@ type retagRuntime struct {
 }
 
 func (r *retagRuntime) Run(ctx context.Context, dir string, args ...string) (string, error) {
-	if image, format, ok := testImageInspectArgs(args); ok && image == r.imageName {
-		if format != "{{.Id}}" {
-			return "", errors.New("label inspection used the mutable image tag")
+	image, format, ok := testImageInspectArgs(args)
+	if !ok || image != r.imageName {
+		return r.imageDecisionRuntime.Run(ctx, dir, args...)
+	}
+	if format != "{{.Id}}" {
+		return "", errors.New("label inspection used the mutable image tag")
+	}
+	r.tagInspections++
+	id, err := r.imageDecisionRuntime.Run(ctx, dir, args...)
+	if err == nil && r.tagInspections == 1 {
+		r.Add(&containerstest.Image{ID: "sha256:unchecked", Tags: []string{r.imageName}})
+	}
+	return id, err
+}
+
+// buildImageRuntime pauses the first base image build and the builder cache
+// prune until the test sends on release.
+type buildImageRuntime struct {
+	*containerstest.FakeRuntime
+
+	building chan struct{}
+	pruning  chan struct{}
+	release  chan struct{}
+	builds   int
+}
+
+func (r *buildImageRuntime) Run(ctx context.Context, dir string, args ...string) (string, error) {
+	if args[0] != "builder" {
+		return r.FakeRuntime.Run(ctx, dir, args...)
+	}
+	close(r.pruning)
+	if err := r.wait(ctx); err != nil {
+		return "", err
+	}
+	return r.FakeRuntime.Run(ctx, dir, args...)
+}
+
+func (r *buildImageRuntime) RunOut(ctx context.Context, dir string, stdout, stderr io.Writer, args ...string) error {
+	if args[0] != "build" {
+		return r.FakeRuntime.RunOut(ctx, dir, stdout, stderr, args...)
+	}
+	r.builds++
+	if r.builds > 1 {
+		return nil
+	}
+	close(r.building)
+	return r.wait(ctx)
+}
+
+func (r *buildImageRuntime) wait(ctx context.Context) error {
+	select {
+	case <-r.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// pruneInspectRuntime counts image inspections. Before the first one it
+// removes vanish, as another process can between listing and inspection, and
+// fails it with inspectErr when set.
+type pruneInspectRuntime struct {
+	*containerstest.FakeRuntime
+
+	vanish string
+	// vanishContainer is removed right before containers are inspected.
+	vanishContainer string
+	inspectErr      error
+	inspections     int
+}
+
+func (r *pruneInspectRuntime) Run(ctx context.Context, dir string, args ...string) (string, error) {
+	if len(args) > 1 && args[0] == "image" && args[1] == "inspect" {
+		r.inspections++
+		if r.vanish != "" {
+			if _, err := r.FakeRuntime.Run(ctx, dir, "rmi", r.vanish); err != nil {
+				return "", err
+			}
+			r.vanish = ""
 		}
-		r.tagInspections++
-		if r.tagInspections > 1 {
-			return "sha256:unchecked", nil
+		if r.inspectErr != nil {
+			return "", r.inspectErr
 		}
 	}
-	return r.imageDecisionRuntime.Run(ctx, dir, args...)
-}
-
-// danglingImageRuntime lists md images the way Docker 29 does: untagged images
-// appear only under the dangling=true filter. dangling maps a label filter to
-// the IDs of the untagged images it selects. imageTypes maps an image to its
-// md.image_type label. recent names the one image created just now; the others
-// are old enough to prune.
-type danglingImageRuntime struct {
-	containers.Runtime
-
-	tagged     string
-	dangling   map[string]string
-	imageTypes map[string]string
-	inUse      string
-	recent     string
-	removed    []string
-}
-
-func (r *danglingImageRuntime) Run(_ context.Context, _ string, args ...string) (string, error) {
-	switch args[0] {
-	case "images":
-		if !slices.Contains(args, "dangling=true") {
-			return r.tagged, nil
-		}
-		for i, a := range args {
-			if a == "--filter" && strings.HasPrefix(args[i+1], "label=") {
-				return r.dangling[args[i+1]], nil
-			}
-		}
-	case "image":
-		if args[1] != "inspect" {
-			break
-		}
-		switch format := args[len(args)-1]; format {
-		case "{{.Id}}":
-			return args[2], nil
-		case `{{index .Config.Labels "md.image_type"}}`:
-			return r.imageTypes[args[2]], nil
-		case `{{index .Config.Labels "md.created_unix"}}`:
-			if args[2] == r.recent {
-				return strconv.FormatInt(time.Now().Unix(), 10), nil
-			}
-			return "1", nil
-		}
-	case "ps":
-		if slices.Contains(args, "--quiet") {
-			return "", nil
-		}
-		return r.inUse, nil
-	case "rmi":
-		r.removed = append(r.removed, args[1])
-		return "", nil
-	case "builder":
-		return "", nil
+	if args[0] == "inspect" && r.vanishContainer != "" {
+		// No runtime call is in flight: PruneImages runs commands in sequence.
+		r.Store.Containers = slices.DeleteFunc(r.Store.Containers, func(c containerstest.Container) bool { return c.ID == r.vanishContainer })
+		r.vanishContainer = ""
 	}
-	return "", fmt.Errorf("unexpected command: %s", strings.Join(args, " "))
-}
-
-func (r *danglingImageRuntime) Name() string {
-	return "docker"
+	return r.FakeRuntime.Run(ctx, dir, args...)
 }
 
 // launchPruneRuntime pauses container creation to exercise concurrent pruning.
@@ -1361,9 +1684,18 @@ func (r *launchPruneRuntime) Run(ctx context.Context, dir string, args ...string
 		close(r.pruning)
 	}
 	if args[0] == "commit" {
-		r.imageName = args[len(args)-1]
-		r.missing = false
-		return r.imageID, nil
+		img := containerstest.Image{ID: "sha256:fork-snapshot", Tags: []string{args[len(args)-1]}, Labels: map[string]string{}}
+		for i, a := range args {
+			if a != "--change" {
+				continue
+			}
+			if label, ok := strings.CutPrefix(args[i+1], "LABEL "); ok {
+				k, v, _ := strings.Cut(label, "=")
+				img.Labels[k] = v
+			}
+		}
+		r.Add(&img)
+		return img.ID, nil
 	}
 	return r.imageDecisionRuntime.Run(ctx, dir, args...)
 }
@@ -1395,18 +1727,37 @@ func (r *launchPruneRuntime) RunOut(ctx context.Context, dir string, stdout, std
 	}
 }
 
-func newImageDecisionTestClient(t *testing.T, imageName, baseImage string) (*Client, *imageDecisionRuntime) {
+// testBaseImage returns base image ref with ID sha256:base. A remote base
+// carries the repository digest a pull records; a local one has none.
+func testBaseImage(ref string, local bool) *containerstest.Image {
+	img := &containerstest.Image{ID: "sha256:base", Tags: []string{ref}, Architecture: "amd64"}
+	if !local {
+		img.RepoDigests = []string{"ghcr.io/caic-xyz/md-user@sha256:base"}
+	}
+	return img
+}
+
+// newImageDecisionTestClient returns a client whose runtime holds base and,
+// unless imageName is empty, a current specialized image tagged imageName
+// built from it. The base is local when it has no repository digest.
+func newImageDecisionTestClient(t *testing.T, imageName string, base *containerstest.Image) (*Client, *imageDecisionRuntime) {
 	home := t.TempDir()
 	rt := &imageDecisionRuntime{
-		imageName:  imageName,
-		baseImage:  baseImage,
-		imageID:    "sha256:specialized",
-		baseID:     "sha256:base",
-		baseDigest: "ghcr.io/caic-xyz/md-user@sha256:base",
-		arch:       "amd64",
+		FakeRuntime: &containerstest.FakeRuntime{},
+		imageName:   imageName,
+		baseImage:   base.Tags[0],
+		buildID:     "sha256:specialized",
+		localBase:   len(base.RepoDigests) == 0,
 	}
-	c, err := newClient(t.Context(), home, logtest.New(t), rt, io.Discard)
+	rt.Add(base)
+	c, err := newClient(t.Context(), home, logtest.New(t), rt)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if imageName == "" {
+		return c, rt
+	}
+	if err := c.ensureSSH(io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	user, err := c.userIdentity(t.Context())
@@ -1417,139 +1768,75 @@ func newImageDecisionTestClient(t *testing.T, imageName, baseImage string) (*Cli
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt.contextSHA = contextSHA
+	baseDigest := base.ID
+	if len(base.RepoDigests) != 0 {
+		baseDigest = base.RepoDigests[0]
+	}
+	rt.Add(&containerstest.Image{
+		ID:           rt.buildID,
+		Tags:         []string{imageName},
+		Architecture: "amd64",
+		Labels: map[string]string{
+			"md.base_digest": baseDigest,
+			"md.context_sha": contextSHA,
+			"md.image_type":  imageTypeSpecialized,
+			createdLabel:     "1",
+		},
+	})
 	return c, rt
 }
 
+// imageDecisionRuntime serves image state from the shared fake and adds the
+// build, pull, server, and registry behavior specialized image decisions use.
 type imageDecisionRuntime struct {
-	missing             bool
-	infoErr             error
-	imageName           string
-	baseImage           string
-	imageID             string
-	baseID              string
-	baseDigest          string
-	contextSHA          string
-	storedManifest      string
-	remoteManifest      string
-	arch                string
-	localBase           bool
-	pulled              bool
+	*containerstest.FakeRuntime
+
+	imageName string
+	baseImage string
+	// buildID is the ID of every image a build creates.
+	buildID string
+	infoErr error
+	// remoteManifest is the registry's current base manifest digest.
+	remoteManifest string
+	localBase      bool
+	// pulledBaseID and pulledBaseDigest, when set, describe the base image a
+	// pull replaces the local one with.
 	pulledBaseID        string
 	pulledBaseDigest    string
 	builds              int
 	buildErr            error
 	remoteManifestCalls int
-	untagged            []string
 }
 
-func (r *imageDecisionRuntime) Name() string {
-	return "docker"
-}
-
-func (r *imageDecisionRuntime) Executable() string {
-	return "docker"
-}
-
-func (r *imageDecisionRuntime) RemoveContainer(ctx context.Context, name string) error {
-	_, err := r.Run(ctx, "", "rm", "-f", "-v", name)
-	return err
-}
-
-func (r *imageDecisionRuntime) Run(_ context.Context, _ string, args ...string) (string, error) {
-	switch args[0] {
-	case "images":
-		if r.missing || slices.Contains(args, "dangling=true") {
-			return "", nil
-		}
-		return r.imageName, nil
-	case "ps", "builder":
-		return "", nil
-	case "rmi":
-		if args[1] != r.imageName {
-			return "", fmt.Errorf("unexpected image removal: %s", args[1])
-		}
-		r.missing = true
-		return "", nil
-	}
-	if len(args) > 0 && args[0] == "pull" {
-		r.pulled = true
-		return "", nil
-	}
-	if len(args) > 0 && args[0] == "build" {
-		r.builds++
-		if err := writeFakeIIDFile(args, r.imageID); err != nil {
-			return "", err
+func (r *imageDecisionRuntime) Run(ctx context.Context, dir string, args ...string) (string, error) {
+	if args[0] == "pull" {
+		if r.pulledBaseID != "" {
+			r.Add(&containerstest.Image{ID: r.pulledBaseID, Tags: []string{r.baseImage}, RepoDigests: []string{r.pulledBaseDigest}, Architecture: "amd64"})
 		}
 		return "", nil
 	}
-	if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
-		image, format, ok := testImageInspectArgs(args)
-		if !ok {
-			return "", fmt.Errorf("unsupported image inspect args: %s", strings.Join(args, " "))
-		}
-		if image == r.baseImage {
-			return r.inspectBaseImage(format)
-		}
-		if r.imageName == "" || image == r.imageName || image == r.imageID {
-			return r.inspectSpecializedImage(format)
-		}
+	return r.FakeRuntime.Run(ctx, dir, args...)
+}
+
+func (r *imageDecisionRuntime) RunOut(ctx context.Context, dir string, stdout, stderr io.Writer, args ...string) error {
+	if args[0] != "build" {
+		return r.FakeRuntime.RunOut(ctx, dir, stdout, stderr, args...)
 	}
-	return "", fmt.Errorf("unexpected runtime command: %s", strings.Join(args, " "))
-}
-
-func (r *imageDecisionRuntime) RunOut(_ context.Context, _ string, _, _ io.Writer, args ...string) error {
-	if len(args) > 0 && args[0] == "build" {
-		r.builds++
-		if r.buildErr != nil {
-			return r.buildErr
-		}
-		r.missing = false
-		df, err := os.ReadFile(filepath.Join(args[len(args)-1], "Dockerfile"))
-		if err != nil {
-			return err
-		}
-		for line := range strings.SplitSeq(string(df), "\n") {
-			if value, ok := strings.CutPrefix(line, "LABEL md.context_sha="); ok {
-				r.contextSHA, err = strconv.Unquote(value)
-				if err != nil {
-					return err
-				}
-			}
-			if value, ok := strings.CutPrefix(line, "LABEL md.base_manifest_digest="); ok {
-				r.storedManifest, err = strconv.Unquote(value)
-				if err != nil {
-					return err
-				}
-			}
-		}
-		return writeFakeIIDFile(args, r.imageID)
+	r.builds++
+	if r.buildErr != nil {
+		return r.buildErr
 	}
-	return fmt.Errorf("unexpected runtime command: %s", strings.Join(args, " "))
+	img, err := fakeBuildImage(args, r.buildID)
+	if err != nil {
+		return err
+	}
+	r.Add(&img)
+	return nil
 }
 
-func (r *imageDecisionRuntime) List(context.Context) ([]containers.Container, error) {
-	return nil, nil
-}
-
-func (r *imageDecisionRuntime) Info(context.Context) (containers.Info, error) {
-	return containers.Info{CPUs: 14, MemTotal: 16 << 30, MemoryLimit: true}, r.infoErr
-}
-
-func (r *imageDecisionRuntime) InspectContainer(context.Context, string) (*containers.Container, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (r *imageDecisionRuntime) InspectInfo(context.Context, string) (*containers.InspectInfo, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (r *imageDecisionRuntime) HostPort(context.Context, string, string) (int32, error) {
-	return 0, errors.New("not implemented")
-}
-
-func (r *imageDecisionRuntime) ImageArchitecture(context.Context, string) (string, error) {
-	return r.arch, nil
+func (r *imageDecisionRuntime) Info(ctx context.Context) (containers.Info, error) {
+	info, err := r.FakeRuntime.Info(ctx)
+	return info, errors.Join(err, r.infoErr)
 }
 
 func (r *imageDecisionRuntime) RemoteManifestDigest(context.Context, string, string) (string, error) {
@@ -1561,81 +1848,56 @@ func (r *imageDecisionRuntime) BaseImageIsLocal(context.Context, string) bool {
 	return r.localBase
 }
 
-func (r *imageDecisionRuntime) UntagImage(_ context.Context, image string) error {
-	r.untagged = append(r.untagged, image)
-	return nil
-}
-
-func (r *imageDecisionRuntime) Stats(context.Context, string) (*containers.Stats, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (r *imageDecisionRuntime) DiskUsage(context.Context, string) (int64, error) {
-	return 0, errors.New("not implemented")
-}
-
-func (r *imageDecisionRuntime) DiskUsageBatch(context.Context, []string) (map[string]int64, error) {
-	return map[string]int64{}, nil
-}
-
-func (r *imageDecisionRuntime) StatsBatch(context.Context, []string) (map[string]*containers.Stats, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (r *imageDecisionRuntime) WatchStats(context.Context, []string) (iter.Seq2[containers.StatsSample, error], error) {
-	return nil, errors.New("not implemented")
-}
-
-func (r *imageDecisionRuntime) WatchDieEvents(context.Context, string) (iter.Seq2[containers.Event, error], error) {
-	return nil, errors.New("not implemented")
-}
-
-func (r *imageDecisionRuntime) inspectSpecializedImage(format string) (string, error) {
-	if r.missing {
-		return "", fmt.Errorf("No such image: %s", r.imageName)
-	}
-	switch format {
-	case "{{.Id}}":
-		return r.imageID, nil
-	case `{{index .Config.Labels "md.base_digest"}}`:
-		return r.baseDigest, nil
-	case `{{index .Config.Labels "md.context_sha"}}`:
-		return r.contextSHA, nil
-	case `{{index .Config.Labels "md.base_manifest_digest"}}`:
-		return r.storedManifest, nil
-	case `{{index .Config.Labels "md.cache_key"}}`:
-		return "", nil
-	case `{{index .Config.Labels "md.image_type"}}`:
-		if strings.HasPrefix(r.imageName, "md-fork-") {
-			return imageTypeForkSnapshot, nil
+// fakeBuildImage returns the image a runtime builds from args: its tags,
+// platform architecture, and the labels of --label and the Dockerfile, if
+// any. It writes id to the --iidfile path.
+func fakeBuildImage(args []string, id string) (containerstest.Image, error) {
+	img := containerstest.Image{ID: id, Labels: map[string]string{}}
+	dockerfile := filepath.Join(args[len(args)-1], "Dockerfile")
+	iidFile := ""
+	for i := 1; i < len(args)-1; i++ {
+		switch args[i] {
+		case "-t":
+			img.Tags = append(img.Tags, args[i+1])
+		case "--label":
+			k, v, _ := strings.Cut(args[i+1], "=")
+			img.Labels[k] = v
+		case "--platform":
+			_, img.Architecture, _ = strings.Cut(args[i+1], "/")
+		case "-f":
+			dockerfile = args[i+1]
+		case "--iidfile":
+			iidFile = args[i+1]
+		case "--build-arg", "--build-context", "--secret":
+		default:
+			continue
 		}
-		return imageTypeSpecialized, nil
-	case `{{index .Config.Labels "md.created_unix"}}`:
-		return "1", nil
-	default:
-		return "", fmt.Errorf("unexpected specialized image format: %s", format)
+		i++
 	}
-}
-
-func (r *imageDecisionRuntime) inspectBaseImage(format string) (string, error) {
-	switch format {
-	case "{{index .RepoDigests 0}}":
-		if r.pulled && r.pulledBaseDigest != "" {
-			return r.pulledBaseDigest, nil
-		}
-		return r.baseDigest, nil
-	case "{{.Id}}":
-		if r.pulled && r.pulledBaseID != "" {
-			return r.pulledBaseID, nil
-		}
-		return r.baseID, nil
-	default:
-		return "", fmt.Errorf("unexpected base image format: %s", format)
+	// Tests that exercise only the command line build without a Dockerfile.
+	df, err := os.ReadFile(dockerfile) //nolint:gosec // build context comes from the code under test.
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return img, err
 	}
+	for line := range strings.SplitSeq(string(df), "\n") {
+		if label, ok := strings.CutPrefix(line, "LABEL "); ok {
+			k, v, _ := strings.Cut(label, "=")
+			if unquoted, err := strconv.Unquote(v); err == nil {
+				v = unquoted
+			}
+			img.Labels[k] = v
+		}
+	}
+	if iidFile != "" {
+		if err := os.WriteFile(iidFile, []byte(id+"\n"), 0o600); err != nil { //nolint:gosec // the iidfile path comes from the code under test.
+			return img, err
+		}
+	}
+	return img, nil
 }
 
 func testImageInspectArgs(args []string) (image, format string, ok bool) {
-	if len(args) != 5 {
+	if len(args) != 5 || args[0] != "image" || args[1] != "inspect" {
 		return "", "", false
 	}
 	if args[2] == "--format" {
@@ -1649,26 +1911,40 @@ func testImageInspectArgs(args []string) (image, format string, ok bool) {
 
 func newTestClient(t *testing.T, home, runtimePath string) *Client {
 	logger := logtest.New(t)
-	c, err := newClient(t.Context(), home, logger, testRuntime(t, runtimePath, logger, nil), io.Discard)
+	c, err := newClient(t.Context(), home, logger, testRuntime(t, runtimePath, logger, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return c
 }
 
+// fakeRuntime makes the test binary a fake runtime logging to logPath. Its
+// image store holds the specialized image md-specialized-test and, when
+// localBase, a pulled copy of md-user.
 func fakeRuntime(t *testing.T, logPath string, localBase bool) string {
+	store := &containerstest.Store{}
+	store.Add(&containerstest.Image{ID: "sha256:specialized", Tags: []string{"md-specialized-test"}})
+	if localBase {
+		store.Add(&containerstest.Image{ID: "sha256:local", Tags: []string{"ghcr.io/caic-xyz/md-user:latest"}, RepoDigests: []string{"ghcr.io/caic-xyz/md-user@sha256:local"}})
+	}
 	t.Setenv(fakeRuntimeEnv, "1")
 	t.Setenv(fakeRuntimeLogEnv, logPath)
-	if localBase {
-		t.Setenv(fakeRuntimeLocalBaseEnv, "1")
-	} else {
-		t.Setenv(fakeRuntimeLocalBaseEnv, "0")
-	}
+	t.Setenv(fakeRuntimeStoreEnv, writeFakeRuntimeStore(t, store))
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	return exe
+}
+
+// writeFakeRuntimeStore saves s for fake runtime processes and returns its
+// path, the value of fakeRuntimeStoreEnv.
+func writeFakeRuntimeStore(t testing.TB, s *containerstest.Store) string {
+	path := filepath.Join(t.TempDir(), "store.json")
+	if err := s.SaveFile(path); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func removeAllWithRetry(path string) error {
@@ -1808,7 +2084,10 @@ func runFakeSSH(args []string) int {
 	return 0
 }
 
-func runFakeRuntime(args []string, logPath string, localBase bool, containerState, runtimeError string) int {
+// runFakeRuntime answers runtime commands as the test binary re-executed as
+// docker or podman. Image and container state commands go to the image store
+// saved at storePath.
+func runFakeRuntime(args []string, logPath, storePath, containerState, runtimeError string) int {
 	if slices.Equal(args, []string{"buildx", "version"}) {
 		return 0
 	}
@@ -1816,77 +2095,71 @@ func runFakeRuntime(args []string, logPath string, localBase bool, containerStat
 		_, _ = fmt.Fprintf(os.Stderr, "writing fake runtime log: %v\n", err)
 		return 1
 	}
-	if len(args) > 0 && args[0] == "info" {
+	switch args[0] {
+	case "info":
 		out := os.Getenv(fakeRuntimeInfoEnv)
 		if out == "" {
 			out = `{"NCPU":14,"MemTotal":17179869184,"MemoryLimit":true}`
 		}
 		_, _ = fmt.Fprintln(os.Stdout, out)
 		return 0
-	}
-	if len(args) >= 2 && args[0] == "inspect" {
+	case "inspect":
 		if runtimeError != "" {
 			_, _ = fmt.Fprintln(os.Stderr, runtimeError)
 			return 1
 		}
-		return fakeRuntimeContainerInspect(args, containerState)
-	}
-	if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
-		return fakeRuntimeInspect(args, localBase)
-	}
-	if len(args) >= 2 && args[0] == "image" && args[1] == "untag" {
-		return 0
-	}
-	if len(args) >= 1 && args[0] == "pull" {
+		if len(args) >= 2 && !strings.HasPrefix(args[1], "--format") {
+			return fakeRuntimeContainerInspect(args, containerState)
+		}
+	case "pull":
 		_, _ = fmt.Fprintln(os.Stderr, "network unreachable")
 		return 1
-	}
-	if len(args) >= 1 && args[0] == "build" {
-		if err := writeFakeIIDFile(args, "sha256:specialized"); err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "writing fake iidfile: %v\n", err)
+	case "build":
+		if err := fakeRuntimeBuild(args, storePath); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "fake build: %v\n", err)
 			return 1
 		}
 		return 0
-	}
-	if len(args) >= 1 && args[0] == "rmi" {
+	case "rm":
 		return 0
-	}
-	if len(args) >= 1 && args[0] == "rm" {
-		return 0
-	}
-	if len(args) >= 1 && args[0] == "exec" && containerState == "exited" {
-		_, _ = fmt.Fprintln(os.Stderr, "container is not running")
-		return 1
-	}
-	if len(args) >= 1 && args[0] == "stats" {
+	case "exec":
+		if containerState == "exited" {
+			_, _ = fmt.Fprintln(os.Stderr, "container is not running")
+			return 1
+		}
+	case "stats":
 		_, _ = fmt.Fprintln(os.Stdout, `{"Name":"md-one","CPUPerc":"1.5%","MemUsage":"10MiB / 1GiB","MemPerc":"1%","PIDs":"3","NetIO":"2kB / 3kB","BlockIO":"4kB / 5kB"}`)
 		return 0
-	}
-	if len(args) >= 2 && args[0] == "manifest" && args[1] == "inspect" {
-		_, _ = fmt.Fprintln(os.Stdout, `{"manifests":[{"digest":"sha256:remote","platform":{"architecture":"amd64","os":"linux"}}]}`)
-		return 0
-	}
-	if len(args) >= 1 && args[0] == "logs" {
+	case "manifest":
+		if len(args) >= 2 && args[1] == "inspect" {
+			_, _ = fmt.Fprintln(os.Stdout, `{"manifests":[{"digest":"sha256:remote","platform":{"architecture":"amd64","os":"linux"}}]}`)
+			return 0
+		}
+	case "logs":
 		_, _ = fmt.Fprintln(os.Stdout, "[start.sh] ERROR: md startup is missing sshd, requested by md start")
 		return 0
 	}
-	if len(args) >= 1 && args[0] == "builder" {
-		return 0
+	if storePath == "" {
+		_, _ = fmt.Fprintf(os.Stderr, "unexpected command without %s: %s\n", fakeRuntimeStoreEnv, strings.Join(args, " "))
+		return 1
 	}
-	_, _ = fmt.Fprintf(os.Stderr, "unexpected command: %s\n", strings.Join(args, " "))
-	return 1
+	return containerstest.RunFile(storePath, args, os.Stdout, os.Stderr)
 }
 
-func writeFakeIIDFile(args []string, imageID string) error {
-	for i, arg := range args {
-		if arg == "--iidfile" && i+1 < len(args) {
-			return os.WriteFile(args[i+1], []byte(imageID+"\n"), 0o600) //nolint:gosec // test path comes from private temp dir.
-		}
-		if path, ok := strings.CutPrefix(arg, "--iidfile="); ok {
-			return os.WriteFile(path, []byte(imageID+"\n"), 0o600) //nolint:gosec // test path comes from private temp dir.
-		}
+// fakeRuntimeBuild stores the image the build args describe as
+// sha256:specialized. Without a store, as when a test runs the fake directly,
+// it only reports the image ID.
+func fakeRuntimeBuild(args []string, storePath string) error {
+	img, err := fakeBuildImage(args, "sha256:specialized")
+	if err != nil || storePath == "" {
+		return err
 	}
-	return nil
+	store, err := containerstest.LoadFile(storePath)
+	if err != nil {
+		return err
+	}
+	store.Add(&img)
+	return store.SaveFile(storePath)
 }
 
 func fakeRuntimeContainerInspect(args []string, state string) int {
@@ -1923,33 +2196,6 @@ func appendFakeCommandLog(logPath string, args []string) error {
 	return f.Close()
 }
 
-func fakeRuntimeInspect(args []string, localBase bool) int {
-	argLine := strings.Join(args, " ")
-	if strings.Contains(argLine, "md-specialized-test") && strings.Contains(argLine, "{{.Id}}") {
-		_, _ = fmt.Fprintln(os.Stdout, "sha256:specialized")
-		return 0
-	}
-	if strings.Contains(argLine, "{{.Id}}") {
-		if localBase {
-			_, _ = fmt.Fprintln(os.Stdout, "sha256:local")
-			return 0
-		}
-		return 1
-	}
-	if strings.Contains(argLine, "{{index .RepoDigests 0}}") {
-		if localBase {
-			_, _ = fmt.Fprintln(os.Stdout, "ghcr.io/caic-xyz/md-user@sha256:local")
-			return 0
-		}
-		return 1
-	}
-	if strings.Contains(argLine, "md.version") {
-		return 0
-	}
-	_, _ = fmt.Fprintf(os.Stderr, "unexpected image inspect command: %s\n", argLine)
-	return 1
-}
-
 func TestBaseImageIsLocal(t *testing.T) {
 	t.Parallel()
 	exe, err := os.Executable()
@@ -1961,8 +2207,13 @@ func TestBaseImageIsLocal(t *testing.T) {
 		fakeRuntimeEnv + "=1",
 		fakeRuntimeLogEnv + "=" + filepath.Join(t.TempDir(), "runtime.log"),
 	}
-	present := testRuntime(t, exe, logger, append(slices.Clone(env), fakeRuntimeLocalBaseEnv+"=1"))
-	missing := testRuntime(t, exe, logger, append(slices.Clone(env), fakeRuntimeLocalBaseEnv+"=0"))
+	store := &containerstest.Store{}
+	store.Add(&containerstest.Image{ID: "sha256:user", Tags: []string{"md-user-local"}, RepoDigests: []string{"md-user-local@sha256:0123456789abcdef"}})
+	store.Add(&containerstest.Image{ID: "sha256:ubuntu", Tags: []string{"ubuntu:latest", "docker.io/library/ubuntu:latest"}})
+	store.Add(&containerstest.Image{ID: "sha256:team", Tags: []string{"myteam/image:latest"}})
+	store.Add(&containerstest.Image{ID: "sha256:remote", Tags: []string{"ghcr.io/caic-xyz/md-user:latest", "localhost:5000/md-user:latest"}})
+	present := testRuntime(t, exe, logger, append(slices.Clone(env), fakeRuntimeStoreEnv+"="+writeFakeRuntimeStore(t, store)))
+	missing := testRuntime(t, exe, logger, env)
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
 		for _, image := range []string{
