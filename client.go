@@ -2308,48 +2308,153 @@ func validateCacheMounts(caches []CacheMount) error {
 	return nil
 }
 
-// WellKnownCaches is the set of predefined build-tool caches, keyed by short
-// name. Each name may expand to multiple [CacheMount]s (e.g. "cargo" covers
-// both the registry index and git sources). HostPath values use "~/" as a
-// prefix that [Container.Launch] resolves to the host user's home directory at
-// runtime; ContainerPath values may use "~/" for the container user's home
-// directory.
-var WellKnownCaches = map[string][]CacheMount{
-	"android-keys": {
-		{Name: "android-keys", Description: "Android debug keystore and ADB keys", HostPath: "~/.android", ContainerPath: "/home/user/.android", Shallow: true},
-	},
-	"bun": {
-		{Name: "bun", Description: "Bun package manager", HostPath: "~/.bun/install/cache", ContainerPath: "/home/user/.bun/install/cache"},
-	},
-	"cargo": {
-		{Name: "cargo-registry", Description: "Rust cargo registry and git", HostPath: "~/.cargo/registry", ContainerPath: "/home/user/.cargo/registry"},
-		{Name: "cargo-git", Description: "Rust cargo registry and git", HostPath: "~/.cargo/git", ContainerPath: "/home/user/.cargo/git"},
-	},
-	// "go-build": {
-	// 	{Name: "go-build", Description: "Go build cache", HostPath: "~/.cache/go-build", ContainerPath: "/home/user/.cache/go-build"},
-	// },
-	"go-mod": {
-		{Name: "go-mod", Description: "Go module cache", HostPath: "~/go/pkg/mod", ContainerPath: "/home/user/go/pkg/mod"},
-	},
-	"gradle": {
-		{Name: "gradle-caches", Description: "Gradle caches and wrapper", HostPath: "~/.gradle/caches", ContainerPath: "/home/user/.gradle/caches"},
-		{Name: "gradle-wrapper", Description: "Gradle caches and wrapper", HostPath: "~/.gradle/wrapper/dists", ContainerPath: "/home/user/.gradle/wrapper/dists"},
-	},
-	"maven": {
-		{Name: "maven", Description: "Maven repository", HostPath: "~/.m2/repository", ContainerPath: "/home/user/.m2/repository"},
-	},
-	"npm": {
-		{Name: "npm", Description: "npm cache", HostPath: "~/.npm", ContainerPath: "/home/user/.npm"},
-	},
-	"pip": {
-		{Name: "pip", Description: "Python pip cache", HostPath: "~/.cache/pip", ContainerPath: "/home/user/.cache/pip"},
-	},
-	"pnpm": {
-		{Name: "pnpm", Description: "pnpm store", HostPath: "~/.local/share/pnpm/store", ContainerPath: "/home/user/.local/share/pnpm/store"},
-	},
-	"uv": {
-		{Name: "uv", Description: "UV Python package manager", HostPath: "~/.cache/uv", ContainerPath: "/home/user/.cache/uv"},
-	},
+// errToolNotInstalled marks a probe whose tool is absent from PATH; the
+// caller keeps the cache's default host path.
+var errToolNotInstalled = errors.New("tool not installed")
+
+var reStoreVersion = regexp.MustCompile(`/v\d+$`)
+
+// pnpmDefaultStorePath returns the platform default pnpm store for hosts
+// without a probeable pnpm: ~/Library/pnpm/store on macOS, hypothesized from
+// the "Library/pnpm/store" string embedded in the darwin/arm64 pnpm
+// executable; confirm against a macOS host before treating it as settled.
+// ~/.local/share/pnpm/store elsewhere.
+func pnpmDefaultStorePath() string {
+	if runtime.GOOS == "darwin" {
+		return "~/Library/pnpm/store"
+	}
+	return "~/.local/share/pnpm/store"
+}
+
+// toolCacheDir runs a host tool command that prints a directory the tool
+// owns and returns it slash-normalized.
+func toolCacheDir(ctx context.Context, name string, args ...string) (string, error) {
+	// Bound the probe so a hung tool cannot stall image builds.
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probeCtx, name, args...).Output() //nolint:gosec // G204: name is a fixed tool name from the probe call sites.
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return "", errToolNotInstalled
+		}
+		return "", fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+	}
+	p := lastLine(out)
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("%s %s: unexpected output %q", name, strings.Join(args, " "), p)
+	}
+	return filepath.ToSlash(p), nil
+}
+
+// lastLine returns the last non-empty line of out, trimmed.
+func lastLine(out []byte) string {
+	lines := strings.Split(string(out), "\n")
+	for line := range slices.Backward(lines) {
+		if s := strings.TrimSpace(lines[line]); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// resolveCacheHostPaths asks the host toolchains where they keep their
+// caches, so custom configurations (PNPM_HOME, .npmrc, GOPATH, ...) land in
+// the image instead of a default the tool never uses. The returned paths are
+// keyed by well-known cache name. A tool that is not installed contributes
+// nothing and is not an error; other probe failures are joined into the
+// error and the caller keeps the default host path for that cache.
+func resolveCacheHostPaths(ctx context.Context) (map[string]string, error) {
+	paths := make(map[string]string)
+	var errs []error
+	record := func(cache string, p string, err error) {
+		switch {
+		case err == nil:
+			paths[cache] = p
+		case errors.Is(err, errToolNotInstalled):
+			// Keep the cache's default host path.
+		default:
+			errs = append(errs, err)
+		}
+	}
+
+	p, err := toolCacheDir(ctx, "go", "env", "GOMODCACHE")
+	record("go-mod", p, err)
+	p, err = toolCacheDir(ctx, "npm", "config", "get", "cache")
+	record("npm", p, err)
+	p, err = toolCacheDir(ctx, "pnpm", "store", "path")
+	record("pnpm", p, err)
+	if p, ok := paths["pnpm"]; ok {
+		// pnpm store path ends in the store-format version (e.g. /v11); the
+		// parent directory is the stable mount unit across upgrades.
+		paths["pnpm"] = reStoreVersion.ReplaceAllString(p, "")
+	}
+	p, err = toolCacheDir(ctx, "pip", "cache", "dir")
+	if errors.Is(err, errToolNotInstalled) {
+		p, err = toolCacheDir(ctx, "pip3", "cache", "dir")
+	}
+	record("pip", p, err)
+	p, err = toolCacheDir(ctx, "uv", "cache", "dir")
+	record("uv", p, err)
+	p, err = toolCacheDir(ctx, "bun", "pm", "cache")
+	record("bun", p, err)
+
+	return paths, errors.Join(errs...)
+}
+
+// WellKnownCaches returns the set of predefined build-tool caches, keyed by
+// short name. Each name may expand to multiple [CacheMount]s (e.g. "cargo"
+// covers both the registry index and git sources). HostPath values use "~/"
+// as a prefix that [Container.Launch] resolves to the host user's home
+// directory at runtime; ContainerPath values may use "~/" for the container
+// user's home directory.
+//
+// The bun, go-mod, npm, pip, pnpm, and uv entries resolve their host path
+// against the host toolchain on every call via resolveCacheHostPaths. The
+// table is best-effort: an error reports host probes that failed
+// unexpectedly, and the returned table stays usable with the degraded
+// entries at their default paths. A host without a toolchain is not an error.
+func WellKnownCaches(ctx context.Context) (map[string][]CacheMount, error) {
+	detected, err := resolveCacheHostPaths(ctx)
+	host := func(name, def string) string {
+		if p, ok := detected[name]; ok {
+			return p
+		}
+		return def
+	}
+	return map[string][]CacheMount{
+		"android-keys": {
+			{Name: "android-keys", Description: "Android debug keystore and ADB keys", HostPath: "~/.android", ContainerPath: "/home/user/.android", Shallow: true},
+		},
+		"bun": {
+			{Name: "bun", Description: "Bun package manager", HostPath: host("bun", "~/.bun/install/cache"), ContainerPath: "/home/user/.bun/install/cache"},
+		},
+		"cargo": {
+			{Name: "cargo-registry", Description: "Rust cargo registry and git", HostPath: "~/.cargo/registry", ContainerPath: "/home/user/.cargo/registry"},
+			{Name: "cargo-git", Description: "Rust cargo registry and git", HostPath: "~/.cargo/git", ContainerPath: "/home/user/.cargo/git"},
+		},
+		"go-mod": {
+			{Name: "go-mod", Description: "Go module cache", HostPath: host("go-mod", "~/go/pkg/mod"), ContainerPath: "/home/user/go/pkg/mod"},
+		},
+		"gradle": {
+			{Name: "gradle-caches", Description: "Gradle caches and wrapper", HostPath: "~/.gradle/caches", ContainerPath: "/home/user/.gradle/caches"},
+			{Name: "gradle-wrapper", Description: "Gradle caches and wrapper", HostPath: "~/.gradle/wrapper/dists", ContainerPath: "/home/user/.gradle/wrapper/dists"},
+		},
+		"maven": {
+			{Name: "maven", Description: "Maven repository", HostPath: "~/.m2/repository", ContainerPath: "/home/user/.m2/repository"},
+		},
+		"npm": {
+			{Name: "npm", Description: "npm cache", HostPath: host("npm", "~/.npm"), ContainerPath: "/home/user/.npm"},
+		},
+		"pip": {
+			{Name: "pip", Description: "Python pip cache", HostPath: host("pip", "~/.cache/pip"), ContainerPath: "/home/user/.cache/pip"},
+		},
+		"pnpm": {
+			{Name: "pnpm", Description: "pnpm store", HostPath: host("pnpm", pnpmDefaultStorePath()), ContainerPath: "/home/user/.local/share/pnpm/store"},
+		},
+		"uv": {
+			{Name: "uv", Description: "UV Python package manager", HostPath: host("uv", "~/.cache/uv"), ContainerPath: "/home/user/.cache/uv"},
+		},
+	}, err
 }
 
 //

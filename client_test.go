@@ -352,11 +352,16 @@ func TestAgentContainerPaths(t *testing.T) {
 }
 
 func TestWellKnownCaches(t *testing.T) {
-	t.Parallel()
-	if len(WellKnownCaches) == 0 {
+	t.Setenv("PNPM_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	caches, err := WellKnownCaches(t.Context())
+	if err != nil {
+		t.Fatalf("WellKnownCaches: %v", err)
+	}
+	if len(caches) == 0 {
 		t.Fatal("WellKnownCaches must not be empty")
 	}
-	for name, mounts := range WellKnownCaches {
+	for name, mounts := range caches {
 		if len(mounts) == 0 {
 			t.Errorf("WellKnownCaches[%q] is empty", name)
 		}
@@ -364,8 +369,10 @@ func TestWellKnownCaches(t *testing.T) {
 			if m.Name == "" {
 				t.Errorf("WellKnownCaches[%q]: CacheMount.Name is empty", name)
 			}
-			if !strings.HasPrefix(m.HostPath, "~/") {
-				t.Errorf("WellKnownCaches[%q] %q: HostPath should start with ~/; got %q", name, m.Name, m.HostPath)
+			// Host paths are home-relative (~/) except for toolchain-resolved
+			// entries (go-mod), which are absolute.
+			if !strings.HasPrefix(m.HostPath, "~/") && !filepath.IsAbs(m.HostPath) {
+				t.Errorf("WellKnownCaches[%q] %q: HostPath should be home-relative or absolute; got %q", name, m.Name, m.HostPath)
 			}
 			if !strings.HasPrefix(m.ContainerPath, "/home/user/") {
 				t.Errorf("WellKnownCaches[%q] %q: ContainerPath should start with /home/user/; got %q", name, m.Name, m.ContainerPath)
@@ -375,6 +382,90 @@ func TestWellKnownCaches(t *testing.T) {
 			t.Errorf("WellKnownCaches[%q]: first CacheMount.Description is empty", name)
 		}
 	}
+}
+
+func TestToolCacheDir(t *testing.T) { //nolint:tparallel // a sibling subtest uses t.Setenv, which cannot run under a parallel parent.
+	t.Run("absolute output", func(t *testing.T) {
+		t.Parallel()
+		p, err := toolCacheDir(t.Context(), "go", "env", "GOCACHE")
+		if err != nil {
+			t.Fatalf("toolCacheDir: %v", err)
+		}
+		if !filepath.IsAbs(p) {
+			t.Errorf("toolCacheDir() = %q, want an absolute path", p)
+		}
+	})
+
+	t.Run("tool not installed", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		if _, err := toolCacheDir(t.Context(), "go", "env", "GOCACHE"); !errors.Is(err, errToolNotInstalled) {
+			t.Errorf("toolCacheDir() error = %v, want errToolNotInstalled", err)
+		}
+	})
+
+	t.Run("unexpected output", func(t *testing.T) {
+		t.Parallel()
+		if _, err := toolCacheDir(t.Context(), "go", "env", "MD_TEST_NO_SUCH_VAR"); err == nil {
+			t.Fatal("toolCacheDir() error = nil, want an error for empty output")
+		}
+	})
+
+	t.Run("cancelled context", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := toolCacheDir(ctx, "go", "env", "GOCACHE"); err == nil {
+			t.Fatal("toolCacheDir() error = nil, want a context error")
+		}
+	})
+}
+
+func TestResolveCacheHostPaths(t *testing.T) { //nolint:tparallel // a sibling subtest uses t.Setenv, which cannot run under a parallel parent.
+	t.Run("go detected", func(t *testing.T) {
+		t.Parallel()
+		paths, err := resolveCacheHostPaths(t.Context())
+		if err != nil {
+			t.Fatalf("resolveCacheHostPaths: %v", err)
+		}
+		if p := paths["go-mod"]; !filepath.IsAbs(p) {
+			t.Errorf("go-mod host path = %q, want an absolute path", p)
+		}
+	})
+
+	t.Run("pnpm store version stripped", func(t *testing.T) {
+		t.Parallel()
+		if _, err := exec.LookPath("pnpm"); err != nil {
+			t.Skip("pnpm not installed")
+		}
+		paths, err := resolveCacheHostPaths(t.Context())
+		if err != nil {
+			t.Fatalf("resolveCacheHostPaths: %v", err)
+		}
+		p := paths["pnpm"]
+		if !filepath.IsAbs(p) || reStoreVersion.MatchString(p) {
+			t.Errorf("pnpm host path = %q, want an absolute path without a /vN suffix", p)
+		}
+	})
+
+	t.Run("no tools", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		paths, err := resolveCacheHostPaths(t.Context())
+		if err != nil {
+			t.Fatalf("resolveCacheHostPaths: %v", err)
+		}
+		if len(paths) != 0 {
+			t.Errorf("resolveCacheHostPaths() = %v, want no detected paths", paths)
+		}
+	})
+
+	t.Run("cancelled context", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := resolveCacheHostPaths(ctx); err == nil {
+			t.Fatal("resolveCacheHostPaths() error = nil, want probe errors")
+		}
+	})
 }
 
 func TestClient(t *testing.T) {

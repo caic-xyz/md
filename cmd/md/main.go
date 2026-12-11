@@ -678,7 +678,7 @@ func (a *app) cmdStart(ctx context.Context, args []string) error {
 	fs.Var(&memory, "memory", "Memory limit: bytes, size (4GiB), or integer runtime RAM percentage (0-100%); 0=no limit")
 	dockerFlags := &shellSplitSlice{}
 	fs.Var(dockerFlags, "docker-flag", "Extra flag passed verbatim to docker/podman run; may be repeated")
-	fs.Usage = func() { printSubcommandUsage(fs) }
+	fs.Usage = func() { printSubcommandUsage(ctx, fs) }
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -699,7 +699,7 @@ func (a *app) cmdStart(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	caches, err := resolveCaches(cacheSpecs.values, noCacheSpecs.values, *noCaches)
+	caches, err := a.resolveCaches(ctx, cacheSpecs.values, noCacheSpecs.values, *noCaches)
 	if err != nil {
 		return err
 	}
@@ -867,7 +867,7 @@ func (a *app) cmdRun(ctx context.Context, args []string) error {
 	fs.Var(&memory, "memory", "Memory limit: bytes, size (4GiB), or integer runtime RAM percentage (0-100%); 0=no limit")
 	dockerFlags := &shellSplitSlice{}
 	fs.Var(dockerFlags, "docker-flag", "Extra flag passed verbatim to docker/podman run; may be repeated")
-	fs.Usage = func() { printSubcommandUsage(fs) }
+	fs.Usage = func() { printSubcommandUsage(ctx, fs) }
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -892,7 +892,7 @@ func (a *app) cmdRun(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	caches, err := resolveCaches(cacheSpecs.values, noCacheSpecs.values, *noCaches)
+	caches, err := a.resolveCaches(ctx, cacheSpecs.values, noCacheSpecs.values, *noCaches)
 	if err != nil {
 		return err
 	}
@@ -1886,7 +1886,7 @@ func (a *app) cmdFork(ctx context.Context, args []string) error {
 	labels := &stringSlice{}
 	fs.Var(labels, "label", "Set Docker container label (key=value); can be repeated")
 	fs.Var(labels, "l", "Set Docker container label (key=value); can be repeated")
-	fs.Usage = func() { printSubcommandUsage(fs) }
+	fs.Usage = func() { printSubcommandUsage(ctx, fs) }
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -2174,6 +2174,99 @@ func (a *app) cmdPrune(ctx context.Context, args []string) error {
 	return errors.Join(errs...)
 }
 
+// wellKnownCacheList returns a sorted comma-separated list of well-known cache
+// names for use in error messages.
+func (a *app) wellKnownCacheList(ctx context.Context) string {
+	wellKnown, _ := md.WellKnownCaches(ctx)
+	names := slices.Sorted(maps.Keys(wellKnown))
+	return strings.Join(names, ", ")
+}
+
+// resolveCaches builds the list of CacheMounts to bake into the image.
+//
+// By default all well-known caches are included (sorted by name).
+// excluded names remove specific well-known caches from that default set.
+// noAll disables all defaults; only caches from customSpecs are included.
+// customSpecs accepts well-known names (to re-add an excluded cache when used
+// with noAll) or "host:container[:ro]" custom paths.
+func (a *app) resolveCaches(ctx context.Context, customSpecs, excluded []string, noAll bool) ([]md.CacheMount, error) {
+	result := make([]md.CacheMount, 0)
+	wellKnown, err := md.WellKnownCaches(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		// A host probe problem does not abort the launch; the degraded
+		// entry keeps its default path.
+		a.logger.Warn("cache detection degraded", "err", err)
+	}
+
+	if !noAll {
+		// Validate excluded names before building the result.
+		for _, n := range excluded {
+			if _, ok := wellKnown[n]; !ok {
+				return nil, fmt.Errorf("unknown --no-cache name %q; valid names: %s", n, a.wellKnownCacheList(ctx))
+			}
+		}
+		excl := make(map[string]struct{}, len(excluded))
+		for _, n := range excluded {
+			excl[n] = struct{}{}
+		}
+		names := make([]string, 0, len(wellKnown))
+		for k := range wellKnown {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if _, excluded := excl[name]; !excluded {
+				result = append(result, wellKnown[name]...)
+			}
+		}
+	}
+
+	// Track mount names already present to avoid duplicates from --cache.
+	seen := make(map[string]struct{}, len(result))
+	for _, m := range result {
+		seen[m.Name] = struct{}{}
+	}
+
+	// Process --cache specs: well-known names or custom host:container[:ro].
+	for _, spec := range customSpecs {
+		if mounts, ok := wellKnown[spec]; ok {
+			for _, m := range mounts {
+				if _, ok := seen[m.Name]; !ok {
+					result = append(result, m)
+					seen[m.Name] = struct{}{}
+				}
+			}
+			continue
+		}
+		// Custom spec: host:container or host:container:ro.
+		parts := strings.SplitN(spec, ":", 3)
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+			return nil, fmt.Errorf("invalid --cache %q: use a well-known name (%s) or host:container[:ro]",
+				spec, a.wellKnownCacheList(ctx))
+		}
+		containerPath, err := md.ResolveMountTarget(parts[0], parts[1])
+		if err != nil {
+			return nil, fmt.Errorf("invalid --cache %q: %w", spec, err)
+		}
+		cm := md.CacheMount{
+			Name:          customCacheName(parts[0]),
+			HostPath:      parts[0],
+			ContainerPath: md.ResolveContainerPath(containerPath),
+		}
+		if len(parts) == 3 {
+			if parts[2] != "ro" {
+				return nil, fmt.Errorf("invalid --cache %q: only ':ro' modifier is supported", spec)
+			}
+			cm.ReadOnly = true
+		}
+		result = append(result, cm)
+	}
+	return result, nil
+}
+
 func cmdVersion(args []string) error {
 	fs := flag.NewFlagSet("version", flag.ExitOnError)
 	if err := fs.Parse(args); err != nil {
@@ -2253,7 +2346,7 @@ func (e *exitCodeError) Unwrap() error {
 
 // printSubcommandUsage prints flag defaults, harness and cache reference tables,
 // and KVM setup help for commands that launch containers.
-func printSubcommandUsage(fs *flag.FlagSet) {
+func printSubcommandUsage(ctx context.Context, fs *flag.FlagSet) {
 	w := fs.Output()
 	_, _ = fmt.Fprintf(w, "Usage of %s:\n", fs.Name())
 	fs.PrintDefaults()
@@ -2266,9 +2359,11 @@ func printSubcommandUsage(fs *flag.FlagSet) {
 	}
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Well-known caches (for --cache / --no-cache):")
-	names := slices.Sorted(maps.Keys(md.WellKnownCaches))
+	// Probe failures only cost the detected paths, which usage does not print.
+	wellKnown, _ := md.WellKnownCaches(ctx)
+	names := slices.Sorted(maps.Keys(wellKnown))
 	for _, name := range names {
-		desc := md.WellKnownCaches[name][0].Description
+		desc := wellKnown[name][0].Description
 		_, _ = fmt.Fprintf(w, "  %-12s %s\n", name, desc)
 	}
 	_, _ = fmt.Fprintln(w, `
@@ -2277,89 +2372,6 @@ KVM with rootless Podman
   Run the ACL command from the host account that runs md.
     sudo setfacl -m "u:$(id -u):rw" /dev/kvm
   Device recreation and systemd's uaccess policy can remove this ACL.`)
-}
-
-// wellKnownCacheList returns a sorted comma-separated list of well-known cache
-// names for use in error messages.
-func wellKnownCacheList() string {
-	names := slices.Sorted(maps.Keys(md.WellKnownCaches))
-	return strings.Join(names, ", ")
-}
-
-// resolveCaches builds the list of CacheMounts to bake into the image.
-//
-// By default all well-known caches are included (sorted by name).
-// excluded names remove specific well-known caches from that default set.
-// noAll disables all defaults; only caches from customSpecs are included.
-// customSpecs accepts well-known names (to re-add an excluded cache when used
-// with noAll) or "host:container[:ro]" custom paths.
-func resolveCaches(customSpecs, excluded []string, noAll bool) ([]md.CacheMount, error) {
-	result := make([]md.CacheMount, 0)
-
-	if !noAll {
-		// Validate excluded names before building the result.
-		for _, n := range excluded {
-			if _, ok := md.WellKnownCaches[n]; !ok {
-				return nil, fmt.Errorf("unknown --no-cache name %q; valid names: %s", n, wellKnownCacheList())
-			}
-		}
-		excl := make(map[string]struct{}, len(excluded))
-		for _, n := range excluded {
-			excl[n] = struct{}{}
-		}
-		names := make([]string, 0, len(md.WellKnownCaches))
-		for k := range md.WellKnownCaches {
-			names = append(names, k)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			if _, excluded := excl[name]; !excluded {
-				result = append(result, md.WellKnownCaches[name]...)
-			}
-		}
-	}
-
-	// Track mount names already present to avoid duplicates from --cache.
-	seen := make(map[string]struct{}, len(result))
-	for _, m := range result {
-		seen[m.Name] = struct{}{}
-	}
-
-	// Process --cache specs: well-known names or custom host:container[:ro].
-	for _, spec := range customSpecs {
-		if mounts, ok := md.WellKnownCaches[spec]; ok {
-			for _, m := range mounts {
-				if _, ok := seen[m.Name]; !ok {
-					result = append(result, m)
-					seen[m.Name] = struct{}{}
-				}
-			}
-			continue
-		}
-		// Custom spec: host:container or host:container:ro.
-		parts := strings.SplitN(spec, ":", 3)
-		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
-			return nil, fmt.Errorf("invalid --cache %q: use a well-known name (%s) or host:container[:ro]",
-				spec, wellKnownCacheList())
-		}
-		containerPath, err := md.ResolveMountTarget(parts[0], parts[1])
-		if err != nil {
-			return nil, fmt.Errorf("invalid --cache %q: %w", spec, err)
-		}
-		cm := md.CacheMount{
-			Name:          customCacheName(parts[0]),
-			HostPath:      parts[0],
-			ContainerPath: md.ResolveContainerPath(containerPath),
-		}
-		if len(parts) == 3 {
-			if parts[2] != "ro" {
-				return nil, fmt.Errorf("invalid --cache %q: only ':ro' modifier is supported", spec)
-			}
-			cm.ReadOnly = true
-		}
-		result = append(result, cm)
-	}
-	return result, nil
 }
 
 // resolveMounts builds the list of runtime bind mounts.

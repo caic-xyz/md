@@ -1097,7 +1097,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("default_includes_all_well_known", func(t *testing.T) {
 		t.Parallel()
-		got, err := resolveCaches(nil, nil, false)
+		got, err := newApp(io.Discard).resolveCaches(t.Context(), nil, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1110,7 +1110,11 @@ func TestResolveCaches(t *testing.T) {
 		for _, c := range got {
 			present[c.Name] = struct{}{}
 		}
-		for name, mounts := range md.WellKnownCaches {
+		wellKnown, err := md.WellKnownCaches(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, mounts := range wellKnown {
 			for _, m := range mounts {
 				if _, ok := present[m.Name]; !ok {
 					t.Errorf("well-known cache %q (%s) missing from default result", name, m.Name)
@@ -1121,7 +1125,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("no_caches_returns_empty_non_nil", func(t *testing.T) {
 		t.Parallel()
-		got, err := resolveCaches(nil, nil, true)
+		got, err := newApp(io.Discard).resolveCaches(t.Context(), nil, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1135,7 +1139,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("no_cache_excludes_named", func(t *testing.T) {
 		t.Parallel()
-		got, err := resolveCaches(nil, []string{"go-mod"}, false)
+		got, err := newApp(io.Discard).resolveCaches(t.Context(), nil, []string{"go-mod"}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1149,7 +1153,11 @@ func TestResolveCaches(t *testing.T) {
 		for _, c := range got {
 			present[c.Name] = struct{}{}
 		}
-		for name, mounts := range md.WellKnownCaches {
+		wellKnown, err := md.WellKnownCaches(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, mounts := range wellKnown {
 			if name == "go-mod" {
 				continue
 			}
@@ -1163,7 +1171,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("no_cache_unknown_name_errors", func(t *testing.T) {
 		t.Parallel()
-		_, err := resolveCaches(nil, []string{"nonexistent"}, false)
+		_, err := newApp(io.Discard).resolveCaches(t.Context(), nil, []string{"nonexistent"}, false)
 		if err == nil {
 			t.Fatal("expected error for unknown --no-cache name")
 		}
@@ -1171,7 +1179,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("custom_cache_added", func(t *testing.T) {
 		t.Parallel()
-		got, err := resolveCaches([]string{"/host/path:/container/path"}, nil, true)
+		got, err := newApp(io.Discard).resolveCaches(t.Context(), []string{"/host/path:/container/path"}, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1182,7 +1190,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("custom_cache_name_sanitized", func(t *testing.T) {
 		t.Parallel()
-		got, err := resolveCaches([]string{"/host/Foo.Bar_cache:/container/path"}, nil, true)
+		got, err := newApp(io.Discard).resolveCaches(t.Context(), []string{"/host/Foo.Bar_cache:/container/path"}, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1193,7 +1201,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("custom_cache_expands_container_tilde", func(t *testing.T) {
 		t.Parallel()
-		got, err := resolveCaches([]string{"~/.cache/tool:~/.cache/tool"}, nil, true)
+		got, err := newApp(io.Discard).resolveCaches(t.Context(), []string{"~/.cache/tool:~/.cache/tool"}, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1204,7 +1212,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("custom_cache_expands_bare_container_tilde", func(t *testing.T) {
 		t.Parallel()
-		got, err := resolveCaches([]string{"~:~"}, nil, true)
+		got, err := newApp(io.Discard).resolveCaches(t.Context(), []string{"~:~"}, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1215,7 +1223,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("no_caches_plus_cache_readds_well_known", func(t *testing.T) {
 		t.Parallel()
-		got, err := resolveCaches([]string{"go-mod"}, nil, true)
+		got, err := newApp(io.Discard).resolveCaches(t.Context(), []string{"go-mod"}, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1223,13 +1231,17 @@ func TestResolveCaches(t *testing.T) {
 		for _, c := range got {
 			present[c.Name] = struct{}{}
 		}
-		for _, m := range md.WellKnownCaches["go-mod"] {
+		wellKnown, err := md.WellKnownCaches(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range wellKnown["go-mod"] {
 			if _, ok := present[m.Name]; !ok {
 				t.Errorf("go-mod cache %q should have been re-added", m.Name)
 			}
 		}
 		// No other well-known caches.
-		for name, mounts := range md.WellKnownCaches {
+		for name, mounts := range wellKnown {
 			if name == "go-mod" {
 				continue
 			}
@@ -1243,7 +1255,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("no_duplicate_when_cache_already_default", func(t *testing.T) {
 		t.Parallel()
-		got, err := resolveCaches([]string{"go-mod"}, nil, false)
+		got, err := newApp(io.Discard).resolveCaches(t.Context(), []string{"go-mod"}, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1260,7 +1272,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("custom_cache_ro", func(t *testing.T) {
 		t.Parallel()
-		got, err := resolveCaches([]string{"/host:/cnt:ro"}, nil, true)
+		got, err := newApp(io.Discard).resolveCaches(t.Context(), []string{"/host:/cnt:ro"}, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1271,7 +1283,7 @@ func TestResolveCaches(t *testing.T) {
 
 	t.Run("invalid_custom_spec_errors", func(t *testing.T) {
 		t.Parallel()
-		_, err := resolveCaches([]string{"notapath"}, nil, true)
+		_, err := newApp(io.Discard).resolveCaches(t.Context(), []string{"notapath"}, nil, true)
 		if err == nil {
 			t.Fatal("expected error for invalid custom spec")
 		}
