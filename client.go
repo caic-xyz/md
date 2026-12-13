@@ -2396,7 +2396,10 @@ func toolCacheDir(ctx context.Context, name string, args ...string) (string, err
 	// Bound the probe so a hung tool cannot stall image builds.
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(probeCtx, name, args...).Output() //nolint:gosec // G204: name is a fixed tool name from the probe call sites.
+	cmd := exec.CommandContext(probeCtx, name, args...) //nolint:gosec // G204: name is a fixed tool name from the probe call sites.
+	// uv colors the path when the host sets FORCE_COLOR or CLICOLOR_FORCE; NO_COLOR overrides both.
+	cmd.Env = append(os.Environ(), "NO_COLOR=1")
+	out, err := cmd.Output()
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return "", errToolNotInstalled

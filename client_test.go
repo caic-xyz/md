@@ -35,6 +35,8 @@ import (
 )
 
 const (
+	// fakeCacheToolEnv makes the test binary print its value as a cache directory, colored unless NO_COLOR is set.
+	fakeCacheToolEnv        = "MD_TEST_FAKE_CACHE_TOOL"
 	fakeRuntimeEnv          = "MD_TEST_FAKE_RUNTIME"
 	fakeRuntimeErrorEnv     = "MD_TEST_FAKE_RUNTIME_ERROR"
 	fakeRuntimeInfoEnv      = "MD_TEST_FAKE_RUNTIME_INFO"
@@ -127,6 +129,13 @@ func TestMain(m *testing.M) {
 			os.Exit(runFakeSSH(os.Args[1:]))
 		}
 		os.Exit(runRealSSH(os.Args[1:]))
+	}
+	if dir := os.Getenv(fakeCacheToolEnv); dir != "" {
+		if os.Getenv("NO_COLOR") == "" {
+			dir = "\x1b[36m" + dir + "\x1b[39m"
+		}
+		fmt.Println(dir)
+		os.Exit(0)
 	}
 	if os.Getenv(fakeRuntimeEnv) == "1" {
 		os.Exit(runFakeRuntime(os.Args[1:], os.Getenv(fakeRuntimeLogEnv), os.Getenv(fakeRuntimeStoreEnv), os.Getenv(fakeRuntimeStateEnv), os.Getenv(fakeRuntimeErrorEnv)))
@@ -402,6 +411,19 @@ func TestToolCacheDir(t *testing.T) { //nolint:tparallel // a sibling subtest us
 		}
 		if !filepath.IsAbs(p) {
 			t.Errorf("toolCacheDir() = %q, want an absolute path", p)
+		}
+	})
+
+	t.Run("color forced by the host", func(t *testing.T) {
+		want := filepath.ToSlash(t.TempDir())
+		t.Setenv(fakeCacheToolEnv, want)
+		t.Setenv("NO_COLOR", "")
+		p, err := toolCacheDir(t.Context(), testExecutablePath)
+		if err != nil {
+			t.Fatalf("toolCacheDir: %v", err)
+		}
+		if p != want {
+			t.Errorf("toolCacheDir() = %q, want %q", p, want)
 		}
 	})
 
