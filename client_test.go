@@ -352,9 +352,17 @@ func TestAgentContainerPaths(t *testing.T) {
 	}
 }
 
-func TestWellKnownCaches(t *testing.T) {
-	t.Setenv("PNPM_HOME", "")
-	t.Setenv("XDG_DATA_HOME", "")
+func TestWellKnownCaches(t *testing.T) { //nolint:paralleltest // t.Setenv cannot run in parallel tests.
+	// Unset the variables that relocate the pnpm store so it probes its
+	// default. Setting them to "" is not the same: pnpm 12 resolves an empty
+	// PNPM_HOME or XDG_DATA_HOME to a relative store path. t.Setenv restores
+	// the host values.
+	for _, k := range []string{"PNPM_HOME", "XDG_DATA_HOME"} {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatal(err)
+		}
+	}
 	caches, err := WellKnownCaches(t.Context())
 	if err != nil {
 		t.Fatalf("WellKnownCaches: %v", err)
