@@ -176,6 +176,7 @@ func newClient(ctx context.Context, home string, logger *slog.Logger, rt contain
 		Logger:         logger,
 		DigestCacheTTL: 12 * time.Hour,
 		digestCache:    make(map[string]remoteDigestEntry),
+		buildSem:       make(chan struct{}, 1),
 	}
 	c.keysDir = filepath.Join(c.XDGConfigHome, "md")
 	c.buildLock = flock.New(filepath.Join(c.keysDir, "build.lock"))
@@ -241,12 +242,15 @@ type Client struct {
 	// environments (podman, ssh, git, etc.).
 	env []string
 
-	// buildMu and buildLock serialize builds, warmups, pruning, and launches
+	// buildSem and buildLock serialize builds, warmups, pruning, and launches
 	// through container creation so pruning cannot remove an image being
-	// prepared for launch: buildMu within this process, buildLock across md
-	// processes sharing the config directory. Use lockBuild and unlockBuild;
-	// BuildImage takes buildLock only to prune the builder cache.
-	buildMu   sync.Mutex
+	// prepared for launch: buildSem within this process, buildLock across md
+	// processes sharing the config directory. buildSem is a one-slot channel
+	// instead of a mutex so a waiter gives up when its context ends while
+	// another operation holds it, for example during a stalled pull. Use
+	// lockBuild and unlockBuild; BuildImage takes buildLock only to prune the
+	// builder cache.
+	buildSem  chan struct{}
 	buildLock *flock.Flock
 
 	// mu protects digestCache and imageBuildCache.
@@ -352,13 +356,15 @@ func (c *Client) Get(ctx context.Context, name string) (*Container, error) {
 // BuildImage builds the base Docker images locally for platform:
 // first md-root-local, then md-user-local on top of it.
 //
-// It holds buildMu throughout but buildLock only while pruning the builder
+// It holds buildSem throughout but buildLock only while pruning the builder
 // cache, so other md processes can launch and prune during the long builds.
 // Their image listings omit this build's intermediate layers, while the builder
 // prune can remove dangling images another process's build still needs.
 func (c *Client) BuildImage(ctx context.Context, stdout, stderr io.Writer, platform Platform) (retErr error) {
-	c.buildMu.Lock()
-	defer c.buildMu.Unlock()
+	if err := c.acquireBuildSem(ctx, stdout, false); err != nil {
+		return err
+	}
+	defer func() { <-c.buildSem }()
 	platform = platform.Resolve()
 	if err := platform.Validate(); err != nil {
 		return err
@@ -901,11 +907,14 @@ func (c *Client) containerImageIDs(ctx context.Context) ([]string, error) {
 	return imageIDs, nil
 }
 
-// lockBuild acquires buildMu, then buildLock.
+// lockBuild acquires buildSem, then buildLock. It returns an error wrapping
+// the context's cause when ctx ends first.
 func (c *Client) lockBuild(ctx context.Context, stdout io.Writer, quiet bool) error {
-	c.buildMu.Lock()
+	if err := c.acquireBuildSem(ctx, stdout, quiet); err != nil {
+		return err
+	}
 	if err := c.lockBuildFileLocked(ctx, stdout, quiet); err != nil {
-		c.buildMu.Unlock()
+		<-c.buildSem
 		return err
 	}
 	return nil
@@ -914,11 +923,30 @@ func (c *Client) lockBuild(ctx context.Context, stdout io.Writer, quiet bool) er
 // unlockBuild releases the locks lockBuild acquired.
 func (c *Client) unlockBuild(ctx context.Context) {
 	c.unlockBuildFileLocked(ctx)
-	c.buildMu.Unlock()
+	<-c.buildSem
+}
+
+// acquireBuildSem takes buildSem, waiting for another operation of this
+// process that holds it and reporting the wait unless quiet.
+func (c *Client) acquireBuildSem(ctx context.Context, stdout io.Writer, quiet bool) error {
+	select {
+	case c.buildSem <- struct{}{}:
+		return nil
+	default:
+	}
+	if !quiet {
+		_, _ = fmt.Fprintln(stdout, "- Waiting for another image build or launch to finish ...")
+	}
+	select {
+	case c.buildSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for another image build or launch: %w", context.Cause(ctx))
+	}
 }
 
 // lockBuildFileLocked acquires buildLock, waiting for another md process that
-// holds it and reporting the wait unless quiet. The caller holds buildMu.
+// holds it and reporting the wait unless quiet. The caller holds buildSem.
 func (c *Client) lockBuildFileLocked(ctx context.Context, stdout io.Writer, quiet bool) error {
 	if err := os.MkdirAll(filepath.Dir(c.buildLock.Path()), 0o700); err != nil {
 		return fmt.Errorf("creating build lock directory: %w", err)
@@ -937,7 +965,7 @@ func (c *Client) lockBuildFileLocked(ctx context.Context, stdout io.Writer, quie
 	return nil
 }
 
-// unlockBuildFileLocked releases buildLock. The caller holds buildMu.
+// unlockBuildFileLocked releases buildLock. The caller holds buildSem.
 func (c *Client) unlockBuildFileLocked(ctx context.Context) {
 	if err := c.buildLock.Unlock(); err != nil {
 		c.Logger.Log(ctx, slog.LevelWarn, "unlocking build lock", "path", c.buildLock.Path(), "err", err)
@@ -1194,12 +1222,17 @@ func (c *Client) remoteDigestCacheKey(image, arch string) string {
 	return c.Runtime.Name() + "\x00" + image + "\x00" + arch
 }
 
+// remoteManifestTimeout bounds one registry manifest query. Callers hold the
+// build lock and treat a failed query as unknown, so an unreachable registry
+// must not stall every launch.
+const remoteManifestTimeout = 30 * time.Second
+
 // cachedRemoteManifestDigest returns the remote per-architecture manifest digest.
 // When Client.DigestCacheTTL is non-zero, results are cached for that duration
 // to skip repeated registry round-trips. When zero, the registry is always queried.
 func (c *Client) cachedRemoteManifestDigest(ctx context.Context, image, arch string) (string, error) {
 	if c.DigestCacheTTL == 0 {
-		return c.Runtime.RemoteManifestDigest(ctx, image, arch)
+		return c.remoteManifestDigest(ctx, image, arch)
 	}
 	key := c.remoteDigestCacheKey(image, arch)
 	c.mu.Lock()
@@ -1208,11 +1241,19 @@ func (c *Client) cachedRemoteManifestDigest(ctx context.Context, image, arch str
 		return e.digest, e.err
 	}
 	c.mu.Unlock()
-	digest, err := c.Runtime.RemoteManifestDigest(ctx, image, arch)
+	digest, err := c.remoteManifestDigest(ctx, image, arch)
 	c.mu.Lock()
 	c.digestCache[key] = remoteDigestEntry{digest: digest, err: err, expires: time.Now().Add(c.DigestCacheTTL)}
 	c.mu.Unlock()
 	return digest, err
+}
+
+// remoteManifestDigest queries the registry, giving up after
+// remoteManifestTimeout.
+func (c *Client) remoteManifestDigest(ctx context.Context, image, arch string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, remoteManifestTimeout)
+	defer cancel()
+	return c.Runtime.RemoteManifestDigest(ctx, image, arch)
 }
 
 // activeCacheKey filters caches to those whose host directories exist and
@@ -1729,16 +1770,7 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 		if !quiet {
 			_, _ = fmt.Fprintf(stdout, "- Pulling base image %s ...\n", baseImage)
 		}
-		var pullErr error
-		if quiet {
-			if _, err := c.Runtime.Run(ctx, "", "pull", "--platform", platform, baseImage); err != nil {
-				pullErr = fmt.Errorf("pulling base image: %w", err)
-			}
-		} else {
-			if err := c.Runtime.RunOut(ctx, "", stdout, stderr, "pull", "--platform", platform, baseImage); err != nil {
-				pullErr = fmt.Errorf("pulling base image: %w", err)
-			}
-		}
+		pullErr := c.pullBaseImage(ctx, stdout, stderr, baseImage, platform, baseImageIDBefore != "", quiet)
 		if pullErr != nil {
 			if baseImageIDBefore == "" {
 				return "", pullErr
@@ -1910,6 +1942,38 @@ func (c *Client) buildSpecializedImage(ctx context.Context, stdout, stderr io.Wr
 	c.removeReplacedImage(ctx, stdout, quiet, targetImageIDBefore, imageID, "specialized image")
 	c.removeReplacedImage(ctx, stdout, quiet, baseImageIDBefore, baseImageIDAfter, "base image")
 	return imageID, nil
+}
+
+// basePullTimeout bounds a base image pull when a local copy can stand in for
+// it. The caller holds the build lock, so a pull that never completes, as when
+// the runtime cannot reach the registry, would otherwise block every launch.
+// A pull that runs past it resumes on a later build from the layers it
+// completed.
+const basePullTimeout = 5 * time.Minute
+
+// pullBaseImage pulls baseImage for platform. When haveLocal reports a local
+// copy to fall back on, it gives up after basePullTimeout; a first pull is
+// bounded only by ctx.
+func (c *Client) pullBaseImage(ctx context.Context, stdout, stderr io.Writer, baseImage, platform string, haveLocal, quiet bool) error {
+	pullCtx := ctx
+	if haveLocal {
+		var cancel context.CancelFunc
+		pullCtx, cancel = context.WithTimeout(ctx, basePullTimeout)
+		defer cancel()
+	}
+	var err error
+	if quiet {
+		_, err = c.Runtime.Run(pullCtx, "", "pull", "--platform", platform, baseImage)
+	} else {
+		err = c.Runtime.RunOut(pullCtx, "", stdout, stderr, "pull", "--platform", platform, baseImage)
+	}
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() == nil && errors.Is(pullCtx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("pulling base image: no result after %s: %w", basePullTimeout, err)
+	}
+	return fmt.Errorf("pulling base image: %w", err)
 }
 
 // removeReplacedImage removes previousID when a build or pull replaced it with

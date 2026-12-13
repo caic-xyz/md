@@ -26,6 +26,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/caic-xyz/md/containers"
@@ -734,34 +735,64 @@ func TestClient(t *testing.T) {
 	})
 	t.Run("lockBuild", func(t *testing.T) {
 		t.Parallel()
-		// Two clients sharing a config directory stand in for two md processes.
-		home := t.TempDir()
-		logger := logtest.New(t)
-		holder, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		waiter, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := holder.lockBuild(t.Context(), io.Discard, false); err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-		t.Cleanup(cancel)
-		var out strings.Builder
-		if err := waiter.lockBuild(ctx, &out, false); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("lockBuild while held = %v, want %v", err, context.DeadlineExceeded)
-		}
-		if !strings.Contains(out.String(), "Waiting for another md process") {
-			t.Errorf("output = %q, want wait notice", out.String())
-		}
-		holder.unlockBuild(t.Context())
-		if err := waiter.lockBuild(t.Context(), io.Discard, false); err != nil {
-			t.Fatalf("lockBuild after release: %v", err)
-		}
-		waiter.unlockBuild(t.Context())
+		t.Run("other_process", func(t *testing.T) {
+			t.Parallel()
+			// Two clients sharing a config directory stand in for two md processes.
+			home := t.TempDir()
+			logger := logtest.New(t)
+			holder, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			waiter, err := newClient(t.Context(), home, logger, testRuntime(t, "docker", logger, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.lockBuild(t.Context(), io.Discard, false); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			t.Cleanup(cancel)
+			var out strings.Builder
+			if err := waiter.lockBuild(ctx, &out, false); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("lockBuild while held = %v, want %v", err, context.DeadlineExceeded)
+			}
+			if !strings.Contains(out.String(), "Waiting for another md process") {
+				t.Errorf("output = %q, want wait notice", out.String())
+			}
+			holder.unlockBuild(t.Context())
+			if err := waiter.lockBuild(t.Context(), io.Discard, false); err != nil {
+				t.Fatalf("lockBuild after release: %v", err)
+			}
+			waiter.unlockBuild(t.Context())
+		})
+		t.Run("same_process", func(t *testing.T) {
+			t.Parallel()
+			// A waiter gives up on its context while another operation of the
+			// same client holds the lock, as behind a stalled base image pull.
+			logger := logtest.New(t)
+			c, err := newClient(t.Context(), t.TempDir(), logger, testRuntime(t, "docker", logger, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.lockBuild(t.Context(), io.Discard, false); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			t.Cleanup(cancel)
+			var out strings.Builder
+			if err := c.lockBuild(ctx, &out, false); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("lockBuild while held = %v, want %v", err, context.DeadlineExceeded)
+			}
+			if !strings.Contains(out.String(), "Waiting for another image build or launch") {
+				t.Errorf("output = %q, want wait notice", out.String())
+			}
+			c.unlockBuild(t.Context())
+			if err := c.lockBuild(t.Context(), io.Discard, false); err != nil {
+				t.Fatalf("lockBuild after release: %v", err)
+			}
+			c.unlockBuild(t.Context())
+		})
 	})
 	t.Run("BuildImage", func(t *testing.T) {
 		t.Parallel()
@@ -1394,6 +1425,51 @@ func TestBuildSpecializedImage(t *testing.T) { //nolint:tparallel // fakeRuntime
 			t.Errorf("%s still names %s, want stale tag removed", imageName, img.ID)
 		}
 	})
+
+	t.Run("stalled_pull_uses_local_copy", func(t *testing.T) { //nolint:paralleltest // Sibling subtests use t.Setenv.
+		synctest.Test(t, func(t *testing.T) {
+			const baseImage = "ghcr.io/caic-xyz/md-user:latest"
+			name := userImageName(baseImage, activeCacheKey(nil, ""), PlatformLinuxAMD64.String())
+			c, rt := newImageDecisionTestClient(t, "", testBaseImage(baseImage, false))
+			if err := c.ensureSSH(io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			rt.pullStalls = true
+			start := time.Now()
+			var stdout strings.Builder
+			id, err := c.buildSpecializedImage(t.Context(), &stdout, io.Discard, name, baseImage, PlatformLinuxAMD64.String(), nil, nil, false, false)
+			if err != nil || id != "sha256:specialized" {
+				t.Fatalf("buildSpecializedImage = %q, %v; want build from the local base", id, err)
+			}
+			if d := time.Since(start); d != basePullTimeout {
+				t.Errorf("pull gave up after %s, want %s", d, basePullTimeout)
+			}
+			if !strings.Contains(stdout.String(), "using local copy") {
+				t.Errorf("stdout = %q, want local copy fallback warning", stdout.String())
+			}
+		})
+	})
+
+	t.Run("stalled_first_pull_waits_for_caller", func(t *testing.T) { //nolint:paralleltest // Sibling subtests use t.Setenv.
+		synctest.Test(t, func(t *testing.T) {
+			const baseImage = "ghcr.io/caic-xyz/other:latest"
+			name := userImageName(baseImage, activeCacheKey(nil, ""), PlatformLinuxAMD64.String())
+			c, rt := newImageDecisionTestClient(t, "", testBaseImage("ghcr.io/caic-xyz/md-user:latest", false))
+			if err := c.ensureSSH(io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			rt.pullStalls = true
+			// Without a local copy, a slow first pull is the only way to launch.
+			ctx, cancel := context.WithTimeout(t.Context(), 2*basePullTimeout)
+			t.Cleanup(cancel)
+			if _, err := c.buildSpecializedImage(ctx, io.Discard, io.Discard, name, baseImage, PlatformLinuxAMD64.String(), nil, nil, true, false); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("buildSpecializedImage = %v, want caller deadline", err)
+			}
+			if ctx.Err() == nil {
+				t.Error("pull gave up before the caller's deadline")
+			}
+		})
+	})
 }
 
 func TestSameImageID(t *testing.T) {
@@ -1497,8 +1573,8 @@ func TestEnsureImageLocked(t *testing.T) {
 		rt := &retagRuntime{imageDecisionRuntime: original}
 		c.Runtime = rt
 		ct := &Container{Client: c}
-		c.buildMu.Lock()
-		defer c.buildMu.Unlock()
+		c.buildSem <- struct{}{}
+		t.Cleanup(func() { <-c.buildSem })
 		id, err := ct.ensureImageLocked(t.Context(), io.Discard, io.Discard, baseImage, PlatformLinuxAMD64.String(), nil, true)
 		if err != nil || id != "sha256:specialized" || original.builds != 0 {
 			t.Fatalf("ensureImageLocked = %q, %v; builds = %d; want verified original image", id, err, original.builds)
@@ -1526,8 +1602,8 @@ func TestEnsureImageLocked(t *testing.T) {
 				}
 			}
 			ct := &Container{Client: c}
-			c.buildMu.Lock()
-			defer c.buildMu.Unlock()
+			c.buildSem <- struct{}{}
+			t.Cleanup(func() { <-c.buildSem })
 			if change == "failed_rebuild" {
 				rt.buildErr = errors.New("build failed")
 				if _, err := ct.ensureImageLocked(t.Context(), io.Discard, io.Discard, baseImage, PlatformLinuxAMD64.String(), nil, true); !errors.Is(err, rt.buildErr) {
@@ -1892,8 +1968,11 @@ type imageDecisionRuntime struct {
 	localBase      bool
 	// pulledBaseID and pulledBaseDigest, when set, describe the base image a
 	// pull replaces the local one with.
-	pulledBaseID        string
-	pulledBaseDigest    string
+	pulledBaseID     string
+	pulledBaseDigest string
+	// pullStalls makes a pull wait until its context ends, as when the
+	// runtime cannot reach the registry.
+	pullStalls          bool
 	builds              int
 	buildErr            error
 	remoteManifestCalls int
@@ -1901,6 +1980,10 @@ type imageDecisionRuntime struct {
 
 func (r *imageDecisionRuntime) Run(ctx context.Context, dir string, args ...string) (string, error) {
 	if args[0] == "pull" {
+		if r.pullStalls {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
 		if r.pulledBaseID != "" {
 			r.Add(&containerstest.Image{ID: r.pulledBaseID, Tags: []string{r.baseImage}, RepoDigests: []string{r.pulledBaseDigest}, Architecture: "amd64"})
 		}
@@ -1910,6 +1993,10 @@ func (r *imageDecisionRuntime) Run(ctx context.Context, dir string, args ...stri
 }
 
 func (r *imageDecisionRuntime) RunOut(ctx context.Context, dir string, stdout, stderr io.Writer, args ...string) error {
+	if args[0] == "pull" {
+		_, err := r.Run(ctx, dir, args...)
+		return err
+	}
 	if args[0] != "build" {
 		return r.FakeRuntime.RunOut(ctx, dir, stdout, stderr, args...)
 	}
