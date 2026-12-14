@@ -18,3 +18,6 @@
   name, description, and container paths of each cache, without running any tool. Upgrade: call
   `mounts, err := cache.Resolve(ctx)` on each cache to mount. It runs the host tool that owns the
   cache; on error, the mounts are usable and keep the default location.
+- With `ASK_PROVIDER=openaicompatible`, the API key is no longer sent when the `ASK_REMOTE` server
+  redirects to another scheme, host or port. Upgrade: if your server redirects this way, set
+  `ASK_REMOTE` to the final URL.

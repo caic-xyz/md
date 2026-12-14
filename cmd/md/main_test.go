@@ -1326,30 +1326,53 @@ func TestResolveEnvSpecs(t *testing.T) {
 func TestNewProvider(t *testing.T) {
 	t.Parallel()
 	const apiKey = "test-api-key"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Errorf("method = %q, want %q", r.Method, http.MethodPost)
+	const reply = `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Describe changes"}}]}`
+	gen := func(t *testing.T, remote string) {
+		p, err := newProvider(t.Context(), logtest.New(t), "openaicompatible", "test-model", remote, apiKey)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if got := r.Header.Get("Authorization"); got != "Bearer "+apiKey {
-			t.Errorf("Authorization = %q, want %q", got, "Bearer "+apiKey)
+		t.Cleanup(func() {
+			if err := p.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		})
+		if _, err := p.GenSync(t.Context(), genai.Messages{genai.NewTextMessage("Describe changes")}); err != nil {
+			t.Fatal(err)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Describe changes"}}]}`)
-	}))
-	t.Cleanup(server.Close)
+	}
 
-	p, err := newProvider(t.Context(), logtest.New(t), "openaicompatible", "test-model", server.URL, apiKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := p.Close(); err != nil {
-			t.Errorf("Close: %v", err)
-		}
+	t.Run("authorization", func(t *testing.T) {
+		t.Parallel()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				t.Errorf("method = %q, want %q", r.Method, http.MethodPost)
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer "+apiKey {
+				t.Errorf("Authorization = %q, want %q", got, "Bearer "+apiKey)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, reply)
+		}))
+		t.Cleanup(server.Close)
+		gen(t, server.URL)
 	})
-	if _, err := p.GenSync(t.Context(), genai.Messages{genai.NewTextMessage("Describe changes")}); err != nil {
-		t.Fatal(err)
-	}
+
+	t.Run("cross_origin_redirect", func(t *testing.T) {
+		t.Parallel()
+		// The API key must stay with the configured remote.
+		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Authorization"); got != "" {
+				t.Errorf("Authorization = %q after a redirect to another origin, want none", got)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, reply)
+		}))
+		t.Cleanup(other.Close)
+		server := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+		t.Cleanup(server.Close)
+		gen(t, server.URL)
+	})
 }
 
 func TestShellSplit(t *testing.T) {
