@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	// fakeCacheToolEnv makes the test binary print its value as a cache directory, colored unless NO_COLOR is set.
+	// fakeCacheToolEnv makes the test binary act as runFakeCacheTool with its value.
 	fakeCacheToolEnv        = "MD_TEST_FAKE_CACHE_TOOL"
 	fakeRuntimeEnv          = "MD_TEST_FAKE_RUNTIME"
 	fakeRuntimeErrorEnv     = "MD_TEST_FAKE_RUNTIME_ERROR"
@@ -120,6 +120,31 @@ func testClient(t testing.TB) *Client {
 	return &Client{Logger: logger, Runtime: testRuntime(t, "docker", logger, nil)}
 }
 
+// runFakeCacheTool prints dir, or the working directory when dir is ".", the
+// way host tools report their cache: colored unless NO_COLOR is set, and with a
+// store version when run as pnpm. It fails when run as npm.
+func runFakeCacheTool(dir string) int {
+	if dir == "." {
+		wd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		dir = wd
+	}
+	switch strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") {
+	case "npm":
+		return 1
+	case "pnpm":
+		dir += "/v11"
+	}
+	if os.Getenv("NO_COLOR") == "" {
+		dir = "\x1b[36m" + dir + "\x1b[39m"
+	}
+	fmt.Println(dir)
+	return 0
+}
+
 func TestMain(m *testing.M) {
 	if os.Getenv(fakeGitDiffFailureEnv) == "1" && isFakeGitExecutable(os.Args[0]) {
 		os.Exit(runFakeGit(os.Args[1:]))
@@ -131,11 +156,7 @@ func TestMain(m *testing.M) {
 		os.Exit(runRealSSH(os.Args[1:]))
 	}
 	if dir := os.Getenv(fakeCacheToolEnv); dir != "" {
-		if os.Getenv("NO_COLOR") == "" {
-			dir = "\x1b[36m" + dir + "\x1b[39m"
-		}
-		fmt.Println(dir)
-		os.Exit(0)
+		os.Exit(runFakeCacheTool(dir))
 	}
 	if os.Getenv(fakeRuntimeEnv) == "1" {
 		os.Exit(runFakeRuntime(os.Args[1:], os.Getenv(fakeRuntimeLogEnv), os.Getenv(fakeRuntimeStoreEnv), os.Getenv(fakeRuntimeStateEnv), os.Getenv(fakeRuntimeErrorEnv)))
@@ -361,43 +382,33 @@ func TestAgentContainerPaths(t *testing.T) {
 	}
 }
 
-func TestWellKnownCaches(t *testing.T) { //nolint:paralleltest // t.Setenv cannot run in parallel tests.
-	// Unset the variables that relocate the pnpm store so it probes its
-	// default. Setting them to "" is not the same: pnpm 12 resolves an empty
-	// PNPM_HOME or XDG_DATA_HOME to a relative store path. t.Setenv restores
-	// the host values.
-	for _, k := range []string{"PNPM_HOME", "XDG_DATA_HOME"} {
-		t.Setenv(k, "")
-		if err := os.Unsetenv(k); err != nil {
-			t.Fatal(err)
-		}
-	}
-	caches, err := WellKnownCaches(t.Context())
-	if err != nil {
-		t.Fatalf("WellKnownCaches: %v", err)
-	}
+func TestWellKnownCaches(t *testing.T) {
+	t.Parallel()
+	caches := WellKnownCaches()
 	if len(caches) == 0 {
 		t.Fatal("WellKnownCaches must not be empty")
 	}
-	for name, mounts := range caches {
-		if len(mounts) == 0 {
-			t.Errorf("WellKnownCaches[%q] is empty", name)
+	if !slices.IsSortedFunc(caches, func(a, b WellKnownCache) int { return strings.Compare(a.Name, b.Name) }) {
+		t.Error("WellKnownCaches must be sorted by name")
+	}
+	for i := range caches {
+		c := &caches[i]
+		if c.Description == "" {
+			t.Errorf("%s: Description is empty", c.Name)
 		}
-		for _, m := range mounts {
+		if len(c.mounts) == 0 {
+			t.Errorf("%s: no mounts", c.Name)
+		}
+		for _, m := range c.mounts {
 			if m.Name == "" {
-				t.Errorf("WellKnownCaches[%q]: CacheMount.Name is empty", name)
+				t.Errorf("%s: CacheMount.Name is empty", c.Name)
 			}
-			// Host paths are home-relative (~/) except for toolchain-resolved
-			// entries (go-mod), which are absolute.
-			if !strings.HasPrefix(m.HostPath, "~/") && !filepath.IsAbs(m.HostPath) {
-				t.Errorf("WellKnownCaches[%q] %q: HostPath should be home-relative or absolute; got %q", name, m.Name, m.HostPath)
+			if !strings.HasPrefix(m.HostPath, "~/") {
+				t.Errorf("%s %q: HostPath should start with ~/; got %q", c.Name, m.Name, m.HostPath)
 			}
 			if !strings.HasPrefix(m.ContainerPath, "/home/user/") {
-				t.Errorf("WellKnownCaches[%q] %q: ContainerPath should start with /home/user/; got %q", name, m.Name, m.ContainerPath)
+				t.Errorf("%s %q: ContainerPath should start with /home/user/; got %q", c.Name, m.Name, m.ContainerPath)
 			}
-		}
-		if mounts[0].Description == "" {
-			t.Errorf("WellKnownCaches[%q]: first CacheMount.Description is empty", name)
 		}
 	}
 }
@@ -427,6 +438,24 @@ func TestToolCacheDir(t *testing.T) { //nolint:tparallel // a sibling subtest us
 		}
 	})
 
+	t.Run("ignores the working directory", func(t *testing.T) {
+		home, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv(fakeCacheToolEnv, ".")
+		t.Chdir(t.TempDir())
+		p, err := toolCacheDir(t.Context(), testExecutablePath)
+		if err != nil {
+			t.Fatalf("toolCacheDir: %v", err)
+		}
+		if want := filepath.ToSlash(home); p != want {
+			t.Errorf("tool ran in %q, want the home directory %q", p, want)
+		}
+	})
+
 	t.Run("tool not installed", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
 		if _, err := toolCacheDir(t.Context(), "go", "env", "GOCACHE"); !errors.Is(err, errToolNotInstalled) {
@@ -451,50 +480,53 @@ func TestToolCacheDir(t *testing.T) { //nolint:tparallel // a sibling subtest us
 	})
 }
 
-func TestResolveCacheHostPaths(t *testing.T) { //nolint:tparallel // a sibling subtest uses t.Setenv, which cannot run under a parallel parent.
-	t.Run("go detected", func(t *testing.T) {
+func TestWellKnownCache(t *testing.T) { //nolint:tparallel // a subtest uses t.Setenv, which cannot run under a parallel parent.
+	t.Run("ContainerPaths", func(t *testing.T) {
 		t.Parallel()
-		paths, err := resolveCacheHostPaths(t.Context())
-		if err != nil {
-			t.Fatalf("resolveCacheHostPaths: %v", err)
-		}
-		if p := paths["go-mod"]; !filepath.IsAbs(p) {
-			t.Errorf("go-mod host path = %q, want an absolute path", p)
+		caches := WellKnownCaches()
+		i := slices.IndexFunc(caches, func(c WellKnownCache) bool { return c.Name == "cargo" })
+		want := []string{"/home/user/.cargo/registry", "/home/user/.cargo/git"}
+		if got := caches[i].ContainerPaths(); !slices.Equal(got, want) {
+			t.Errorf("ContainerPaths() = %v, want %v", got, want)
 		}
 	})
-
-	t.Run("pnpm store version stripped", func(t *testing.T) {
-		t.Parallel()
-		if _, err := exec.LookPath("pnpm"); err != nil {
-			t.Skip("pnpm not installed")
+	t.Run("Resolve", func(t *testing.T) {
+		bin := t.TempDir()
+		suffix := ""
+		if runtime.GOOS == "windows" {
+			suffix = ".exe"
 		}
-		paths, err := resolveCacheHostPaths(t.Context())
-		if err != nil {
-			t.Fatalf("resolveCacheHostPaths: %v", err)
+		// bun and uv are absent; pip3 stands in for pip; npm fails.
+		for _, tool := range []string{"go", "npm", "pip3", "pnpm"} {
+			if err := linkOrCopyExecutable(testExecutablePath, filepath.Join(bin, tool+suffix)); err != nil {
+				t.Fatal(err)
+			}
 		}
-		p := paths["pnpm"]
-		if !filepath.IsAbs(p) || reStoreVersion.MatchString(p) {
-			t.Errorf("pnpm host path = %q, want an absolute path without a /vN suffix", p)
+		dir := filepath.ToSlash(t.TempDir())
+		t.Setenv("PATH", bin)
+		t.Setenv(fakeCacheToolEnv, dir)
+		want := map[string]string{
+			"android-keys": "~/.android",
+			"bun":          "~/.bun/install/cache",
+			"cargo":        "~/.cargo/registry",
+			"go-mod":       dir,
+			"gradle":       "~/.gradle/caches",
+			"maven":        "~/.m2/repository",
+			"npm":          "~/.npm",
+			"pip":          dir,
+			"pnpm":         dir,
+			"uv":           "~/.cache/uv",
 		}
-	})
-
-	t.Run("no tools", func(t *testing.T) {
-		t.Setenv("PATH", t.TempDir())
-		paths, err := resolveCacheHostPaths(t.Context())
-		if err != nil {
-			t.Fatalf("resolveCacheHostPaths: %v", err)
-		}
-		if len(paths) != 0 {
-			t.Errorf("resolveCacheHostPaths() = %v, want no detected paths", paths)
-		}
-	})
-
-	t.Run("cancelled context", func(t *testing.T) {
-		t.Parallel()
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		if _, err := resolveCacheHostPaths(ctx); err == nil {
-			t.Fatal("resolveCacheHostPaths() error = nil, want probe errors")
+		caches := WellKnownCaches()
+		for i := range caches {
+			c := &caches[i]
+			mounts, err := c.Resolve(t.Context())
+			if (err != nil) != (c.Name == "npm") {
+				t.Errorf("%s: Resolve() error = %v, want an error only for npm", c.Name, err)
+			}
+			if got := mounts[0].HostPath; got != want[c.Name] {
+				t.Errorf("%s: host path = %q, want %q", c.Name, got, want[c.Name])
+			}
 		}
 	})
 }

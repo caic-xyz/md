@@ -102,7 +102,7 @@ builds that `-short` skips; `-short` therefore still needs registry and Debian p
 
 **Shallow caches**: setting `Shallow: true` on a `CacheMount` copies only top-level files from the host directory, ignoring subdirectories. This is useful for directories like `~/.android` where only a few files (debug.keystore, adbkey) are needed but subdirectories (avd/, cache/) are large and unwanted. The generated Dockerfile emits one `COPY` per file instead of `COPY . <dest>/`. If no top-level files exist, the cache is skipped.
 
-**Adding a new well-known cache**: add an entry to `WellKnownCaches` in `client.go`. No other changes needed — it is automatically picked up by `resolveCaches` and the flag help text.
+**Adding a new well-known cache**: add an entry to `WellKnownCaches` in `client.go`, with `commands` when the tool reports where it keeps its cache. The entry is automatically picked up by `resolveCaches` and the flag help text.
 
 ### Key labels on user image
 

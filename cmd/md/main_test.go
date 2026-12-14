@@ -1105,21 +1105,12 @@ func TestResolveCaches(t *testing.T) {
 		if got == nil {
 			t.Fatal("expected non-nil slice")
 		}
-		// Every well-known cache must appear.
-		present := make(map[string]struct{}, len(got))
-		for _, c := range got {
-			present[c.Name] = struct{}{}
+		want := []string{
+			"android-keys", "bun", "cargo-registry", "cargo-git", "go-mod", "gradle-caches",
+			"gradle-wrapper", "maven", "npm", "pip", "pnpm", "uv",
 		}
-		wellKnown, err := md.WellKnownCaches(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		for name, mounts := range wellKnown {
-			for _, m := range mounts {
-				if _, ok := present[m.Name]; !ok {
-					t.Errorf("well-known cache %q (%s) missing from default result", name, m.Name)
-				}
-			}
+		if names := allNames(got); !slices.Equal(names, want) {
+			t.Errorf("caches = %v, want %v", names, want)
 		}
 	})
 
@@ -1143,29 +1134,12 @@ func TestResolveCaches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, c := range got {
-			if c.Name == "go-mod" {
-				t.Error("go-mod should have been excluded")
-			}
+		want := []string{
+			"android-keys", "bun", "cargo-registry", "cargo-git", "gradle-caches",
+			"gradle-wrapper", "maven", "npm", "pip", "pnpm", "uv",
 		}
-		// Other well-known caches should still be present.
-		present := make(map[string]struct{}, len(got))
-		for _, c := range got {
-			present[c.Name] = struct{}{}
-		}
-		wellKnown, err := md.WellKnownCaches(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		for name, mounts := range wellKnown {
-			if name == "go-mod" {
-				continue
-			}
-			for _, m := range mounts {
-				if _, ok := present[m.Name]; !ok {
-					t.Errorf("cache %q unexpectedly absent", m.Name)
-				}
-			}
+		if names := allNames(got); !slices.Equal(names, want) {
+			t.Errorf("caches = %v, want %v", names, want)
 		}
 	})
 
@@ -1227,29 +1201,8 @@ func TestResolveCaches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		present := make(map[string]struct{}, len(got))
-		for _, c := range got {
-			present[c.Name] = struct{}{}
-		}
-		wellKnown, err := md.WellKnownCaches(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, m := range wellKnown["go-mod"] {
-			if _, ok := present[m.Name]; !ok {
-				t.Errorf("go-mod cache %q should have been re-added", m.Name)
-			}
-		}
-		// No other well-known caches.
-		for name, mounts := range wellKnown {
-			if name == "go-mod" {
-				continue
-			}
-			for _, m := range mounts {
-				if _, ok := present[m.Name]; ok {
-					t.Errorf("cache %q should not be present", m.Name)
-				}
-			}
+		if names := allNames(got); !slices.Equal(names, []string{"go-mod"}) {
+			t.Errorf("caches = %v, want only go-mod", names)
 		}
 	})
 
