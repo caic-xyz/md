@@ -98,6 +98,7 @@ apt-get install -qq -y --no-install-recommends \
   libxml2-dev \
   libzip-dev \
   lldb \
+  llvm \
   locales \
   lsof \
   man-db \
@@ -148,6 +149,9 @@ apt-get install -qq -y --no-install-recommends \
   xvfb \
   xxd \
   zstd >/dev/null
+
+# Debian ships llvm-lipo only under a versioned name; expose the default LLVM's copy.
+ln -sf "$(llvm-config --bindir)/llvm-lipo" /usr/local/bin/llvm-lipo
 
 # Register chromium as www-browser (the Debian virtual package for a web browser).
 # Chromium Provides: www-browser but its postinst only sets up x-www-browser and gnome-www-browser.
