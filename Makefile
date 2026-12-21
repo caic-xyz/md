@@ -54,8 +54,10 @@ fix: custom-gcl
 	@files=$$($(SHELL_SCRIPTS)); [ -z "$$files" ] || go tool shfmt -w $$files
 	@uv run --locked python scripts/update_agents_file_index.py
 
+# Shared Windows runners can run the process-heavy root package over 4x slower
+# than usual, so the timeout only bounds hangs.
 test:
-	@go test -timeout=600s -covermode=count -coverprofile coverage.txt -bench=. -benchtime=1x ./...
+	@go test -timeout=1200s -covermode=count -coverprofile coverage.txt -bench=. -benchtime=1x ./...
 
 git-hooks:
 	@./scripts/install-git-hooks.sh

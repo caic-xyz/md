@@ -175,7 +175,13 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	config := filepath.Join(dir, "config")
-	if err := os.WriteFile(config, nil, 0o600); err != nil {
+	// Process creation dominates the suite's runtime on Windows. A shared
+	// identity saves configuring each repository, and disabling automatic
+	// maintenance saves a process per commit, fetch, merge, and push.
+	const gitConfig = "[user]\n\tname = Test\n\temail = test@test\n" +
+		"[maintenance]\n\tauto = false\n" +
+		"[core]\n\tfsync = none\n"
+	if err := os.WriteFile(config, []byte(gitConfig), 0o600); err != nil {
 		_ = os.RemoveAll(dir)
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
