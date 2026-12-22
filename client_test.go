@@ -57,17 +57,20 @@ const (
 )
 
 var (
-	testExecutablePath   string
-	sharedFakeDockerPath string
+	testExecutablePath string
+	// testTempDir lives until TestMain returns, so state shared across tests,
+	// such as fixtures built once, can outlive the test that built it.
+	testTempDir string
+	// fakeRuntimeDir holds docker and podman copies of the test binary, made
+	// once by TestMain: Windows cannot hardlink the running binary, so a copy
+	// per test would write the whole binary each time.
+	fakeRuntimeDir string
+	exeSuffix      string
 )
 
 func testRuntime(t testing.TB, name string, logger *slog.Logger, env []string) containers.Runtime {
 	if name == "docker" || name == "podman" {
-		path := filepath.Join(t.TempDir(), name+filepath.Ext(sharedFakeDockerPath))
-		if err := linkOrCopyExecutable(testExecutablePath, path); err != nil {
-			t.Fatal(err)
-		}
-		name = path
+		name = filepath.Join(fakeRuntimeDir, name+exeSuffix)
 		env = append(slices.Clone(env), fakeRuntimeEnv+"=1", fakeRuntimeLogEnv+"="+filepath.Join(t.TempDir(), "runtime.log"))
 	}
 	if base := strings.TrimSuffix(filepath.Base(name), ".exe"); base != "docker" && base != "podman" {
@@ -75,8 +78,8 @@ func testRuntime(t testing.TB, name string, logger *slog.Logger, env []string) c
 		if err != nil {
 			t.Fatal(err)
 		}
-		if src == testExecutablePath && sharedFakeDockerPath != "" {
-			name = sharedFakeDockerPath
+		if src == testExecutablePath {
+			name = filepath.Join(fakeRuntimeDir, "docker"+exeSuffix)
 		} else {
 			name = filepath.Join(t.TempDir(), "docker")
 			if runtime.GOOS == "windows" {
@@ -174,6 +177,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	testTempDir = dir
 	config := filepath.Join(dir, "config")
 	// Process creation dominates the suite's runtime on Windows. A shared
 	// identity saves configuring each repository, and disabling automatic
@@ -186,29 +190,28 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	exeSuffix := ""
 	if runtime.GOOS == "windows" {
 		exeSuffix = ".exe"
 	}
 	sshBinDir := filepath.Join(dir, "ssh-bin")
-	runtimeBinDir := filepath.Join(dir, "runtime-bin")
-	for _, sub := range []string{sshBinDir, runtimeBinDir} {
+	fakeRuntimeDir = filepath.Join(dir, "runtime-bin")
+	for _, sub := range []string{sshBinDir, fakeRuntimeDir} {
 		if err := os.MkdirAll(sub, 0o750); err != nil {
 			_ = os.RemoveAll(dir)
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 	}
-	if err := linkOrCopyExecutable(exe, filepath.Join(sshBinDir, "ssh"+exeSuffix)); err != nil {
-		_ = os.RemoveAll(dir)
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	sharedFakeDockerPath = filepath.Join(runtimeBinDir, "docker"+exeSuffix)
-	if err := linkOrCopyExecutable(exe, sharedFakeDockerPath); err != nil {
-		_ = os.RemoveAll(dir)
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	for _, dst := range []string{
+		filepath.Join(sshBinDir, "ssh"+exeSuffix),
+		filepath.Join(fakeRuntimeDir, "docker"+exeSuffix),
+		filepath.Join(fakeRuntimeDir, "podman"+exeSuffix),
+	} {
+		if err := linkOrCopyExecutable(exe, dst); err != nil {
+			_ = os.RemoveAll(dir)
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	}
 	realSSH, _ := exec.LookPath("ssh")
 	for _, entry := range [][2]string{
@@ -266,14 +269,7 @@ func runRealSSH(args []string) int {
 }
 
 func TestNew(t *testing.T) {
-	bin := t.TempDir()
-	suffix := filepath.Ext(sharedFakeDockerPath)
-	for _, name := range []string{"docker", "podman"} {
-		if err := linkOrCopyExecutable(testExecutablePath, filepath.Join(bin, name+suffix)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("PATH", bin)
+	t.Setenv("PATH", fakeRuntimeDir)
 	t.Setenv(fakeRuntimeEnv, "1")
 	home := t.TempDir()
 	t.Setenv(fakeRuntimeLogEnv, filepath.Join(home, "runtime.log"))

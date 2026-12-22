@@ -1,7 +1,7 @@
 # Test, lint, and format the repository.
 
 .DEFAULT_GOAL := help
-.PHONY: help test fix verify git-hooks custom-gcl
+.PHONY: help test fix verify verify-go verify-lint verify-pylint verify-python verify-shell git-hooks custom-gcl
 
 # Command listing the shell scripts that shellcheck and shfmt cover: every tracked *.sh,
 # plus every tracked executable whose first line is a shell shebang, because the container
@@ -23,26 +23,39 @@ custom-gcl:
 	echo 'Building custom-gcl with the shared project linters (one-off; runs when the config, golangci-lint version, or Go toolchain changes)...'; \
 	go tool golangci-lint custom --version "$$version" && echo "$$want" > .custom-gcl.sha
 
-# The one static gate. The gofmt and goimports formatters are checked by
-# custom-gcl run itself (formatters section of .golangci.yml) with its warm
-# analysis cache; a separate `go tool golangci-lint fmt --diff` pass would re-typecheck
-# the whole tree without that cache. Caveat: when another linter fails on the
-# same file, run reports the lint error only, so a formatting problem there
-# surfaces on the next verify after the lint fix. fix applies the formatters
-# through `go tool golangci-lint fmt`.
-verify: custom-gcl
+# The one static gate. Its checks run as independent lanes, concurrently; -k
+# reports every failing lane rather than the first.
+verify:
+	@$(MAKE) --no-print-directory -k -j5 verify-go verify-lint verify-pylint verify-python verify-shell
+
+verify-go:
 	@go tool release check
 	@go mod tidy -diff
 	@go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+	@go tool addlicense -ignore '.venv/**' -ignore '.ruff_cache/**' -ignore 'rsc/root/**' -ignore 'rsc/user/**' -check .
+
+# The gofmt and goimports formatters are checked by custom-gcl run itself
+# (formatters section of .golangci.yml) with its warm analysis cache; a separate
+# `go tool golangci-lint fmt --diff` pass would re-typecheck the whole tree
+# without that cache. Caveat: when another linter fails on the same file, run
+# reports the lint error only, so a formatting problem there surfaces on the
+# next verify after the lint fix. fix applies the formatters through
+# `go tool golangci-lint fmt`.
+verify-lint: custom-gcl
 	@./custom-gcl run --show-stats=false ./...
+
+verify-pylint:
 	@uv run --locked pylint --score=n .
+
+verify-python:
 	@uv run --locked ruff format --check --quiet .
 	@uv run --locked ruff check --quiet .
-	@files=$$($(SHELL_SCRIPTS)); [ -z "$$files" ] || uv run --locked shellcheck -x $$files
-	@files=$$($(SHELL_SCRIPTS)); [ -z "$$files" ] || go tool shfmt -d $$files
-	@go tool addlicense -ignore '.venv/**' -ignore '.ruff_cache/**' -ignore 'rsc/root/**' -ignore 'rsc/user/**' -check .
 	@uv run --locked python scripts/lint_binaries.py
 	@uv run --locked python scripts/update_agents_file_index.py --check
+
+verify-shell:
+	@files=$$($(SHELL_SCRIPTS)); [ -z "$$files" ] || uv run --locked shellcheck -x $$files
+	@files=$$($(SHELL_SCRIPTS)); [ -z "$$files" ] || go tool shfmt -d $$files
 
 # Apply every autofix, then refresh the generated file index. Does not
 # re-check; run verify for that. pylint and shellcheck have no autofixes.

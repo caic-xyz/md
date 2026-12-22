@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -317,6 +318,14 @@ func canonicalTempDir(t *testing.T) string {
 }
 
 func runTestGit(t *testing.T, ctx context.Context, wd string, args ...string) string {
+	out, err := testGit(ctx, wd, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func testGit(ctx context.Context, wd string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // args are from test code
 	cmd.Dir = wd
 	cmd.Env = append(os.Environ(),
@@ -330,9 +339,63 @@ func runTestGit(t *testing.T, ctx context.Context, wd string, args ...string) st
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, stderr.String())
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, stderr.String())
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(string(out)), nil
+}
+
+// gitFixture builds a set of repositories once per test process and gives
+// each caller a private copy, since spawning git dominates the suite on
+// Windows. build creates the repositories under root and must store absolute
+// paths only in the .git/config of the worktrees listed in repos, with forward
+// slashes, so a copy can rewrite them.
+type gitFixture struct {
+	repos []string
+	build func(ctx context.Context, root string) error
+
+	once sync.Once
+	root string
+	err  error
+}
+
+// copy returns the root of a fresh copy of the fixture.
+func (f *gitFixture) copy(t *testing.T) string {
+	f.once.Do(func() {
+		f.root, f.err = os.MkdirTemp(testTempDir, "fixture-*") //nolint:usetesting // t.TempDir would delete the fixture when this test ends.
+		if f.err == nil {
+			// The fixture outlives the test that happens to build it.
+			f.err = f.build(context.WithoutCancel(t.Context()), f.root)
+		}
+	})
+	if f.err != nil {
+		t.Fatal(f.err)
+	}
+	root := canonicalTempDir(t)
+	if err := os.CopyFS(root, os.DirFS(f.root)); err != nil {
+		t.Fatal(err)
+	}
+	for _, repo := range f.repos {
+		config := filepath.Join(root, repo, ".git", "config")
+		b, err := os.ReadFile(config) //nolint:gosec // path is inside this test's temporary directory.
+		if err != nil {
+			t.Fatal(err)
+		}
+		b = bytes.ReplaceAll(b, []byte(filepath.ToSlash(f.root)), []byte(filepath.ToSlash(root)))
+		if err := os.WriteFile(config, b, 0o600); err != nil { //nolint:gosec // G703: path is inside this test's temporary directory.
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+// runFixtureGit runs each git command in order, stopping at the first failure.
+func runFixtureGit(ctx context.Context, commands ...[]string) error {
+	for _, c := range commands {
+		if _, err := testGit(ctx, c[0], c[1:]...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func TestRepositoryObjectCopy(t *testing.T) {
@@ -565,25 +628,84 @@ func writeTestSSHConfig(t *testing.T, home string) {
 	}
 }
 
+// pullFixture holds an origin, a host checkout tracking it, and a container
+// clone one commit ahead, which the host reaches as remote md-test.
+var pullFixture = gitFixture{repos: []string{"host", "container"}, build: func(ctx context.Context, root string) error {
+	origin := filepath.ToSlash(filepath.Join(root, "origin.git"))
+	host := filepath.Join(root, "host")
+	container := filepath.Join(root, "container")
+	if err := runFixtureGit(ctx,
+		[]string{"", "init", "-q", "--bare", "--initial-branch=main", origin},
+		[]string{"", "init", "-q", "--initial-branch=main", host},
+	); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(host, "shared.txt"), []byte("base\n"), 0o600); err != nil {
+		return err
+	}
+	if err := runFixtureGit(ctx,
+		[]string{host, "add", "."},
+		[]string{host, "commit", "-q", "-m", "base"},
+		[]string{host, "remote", "add", "origin", origin},
+		[]string{host, "push", "-q", "-u", "origin", "main"},
+		[]string{"", "clone", "-q", origin, container},
+	); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(container, "shared.txt"), []byte("container v1\n"), 0o600); err != nil {
+		return err
+	}
+	return runFixtureGit(ctx,
+		[]string{container, "commit", "-q", "-am", "container v1"},
+		[]string{host, "remote", "add", "md-test", filepath.ToSlash(container)},
+	)
+}}
+
+// multiBranchPullFixture holds an origin with main and feature, a host
+// checkout tracking both, and a container clone the host reaches as md-test.
+var multiBranchPullFixture = gitFixture{repos: []string{"host", "container"}, build: func(ctx context.Context, root string) error {
+	origin := filepath.ToSlash(filepath.Join(root, "origin.git"))
+	host := filepath.Join(root, "host")
+	container := filepath.Join(root, "container")
+	if err := runFixtureGit(ctx,
+		[]string{"", "init", "-q", "--bare", "--initial-branch=main", origin},
+		[]string{"", "init", "-q", "--initial-branch=main", host},
+	); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(host, "main.txt"), []byte("main base\n"), 0o600); err != nil {
+		return err
+	}
+	if err := runFixtureGit(ctx,
+		[]string{host, "add", "."},
+		[]string{host, "commit", "-q", "-m", "main base"},
+		[]string{host, "remote", "add", "origin", origin},
+		[]string{host, "push", "-q", "-u", "origin", "main"},
+		[]string{host, "switch", "-q", "-c", "feature"},
+	); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(host, "feature.txt"), []byte("feature base\n"), 0o600); err != nil {
+		return err
+	}
+	return runFixtureGit(ctx,
+		[]string{host, "add", "."},
+		[]string{host, "commit", "-q", "-m", "feature base"},
+		[]string{host, "push", "-q", "-u", "origin", "feature"},
+		[]string{host, "switch", "-q", "main"},
+		[]string{"", "clone", "-q", origin, container},
+		[]string{host, "remote", "add", "md-test", filepath.ToSlash(container)},
+	)
+}}
+
 func setupPullTest(t *testing.T) (ct *Container, hostDir, containerDir string) {
 	ctx := t.Context()
 	home := t.TempDir()
 	writeTestSSHConfig(t, home)
 
-	originDir := filepath.Join(t.TempDir(), "origin.git")
-	hostDir = t.TempDir()
-	containerDir = t.TempDir()
-	runTestGit(t, ctx, "", "init", "-q", "--bare", "--initial-branch=main", originDir)
-	runTestGit(t, ctx, hostDir, "init", "-q", "--initial-branch=main")
-	writeTestFile(t, filepath.Join(hostDir, "shared.txt"), "base\n")
-	runTestGit(t, ctx, hostDir, "add", ".")
-	runTestGit(t, ctx, hostDir, "commit", "-q", "-m", "base")
-	runTestGit(t, ctx, hostDir, "remote", "add", "origin", originDir)
-	runTestGit(t, ctx, hostDir, "push", "-q", "-u", "origin", "main")
-	runTestGit(t, ctx, "", "clone", "-q", originDir, containerDir)
-	writeTestFile(t, filepath.Join(containerDir, "shared.txt"), "container v1\n")
-	runTestGit(t, ctx, containerDir, "commit", "-q", "-am", "container v1")
-	runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
+	root := pullFixture.copy(t)
+	hostDir = filepath.Join(root, "host")
+	containerDir = filepath.Join(root, "container")
 
 	logger := logtest.New(t)
 	ct = &Container{
@@ -605,29 +727,12 @@ func setupPullTest(t *testing.T) (ct *Container, hostDir, containerDir string) {
 }
 
 func setupMultiBranchPullTest(t *testing.T) (ct *Container, hostDir, containerDir string) {
-	ctx := t.Context()
 	home := t.TempDir()
 	writeTestSSHConfig(t, home)
 
-	originDir := filepath.Join(t.TempDir(), "origin.git")
-	hostDir = t.TempDir()
-	containerDir = t.TempDir()
-	runTestGit(t, ctx, "", "init", "-q", "--bare", "--initial-branch=main", originDir)
-	runTestGit(t, ctx, hostDir, "init", "-q", "--initial-branch=main")
-	writeTestFile(t, filepath.Join(hostDir, "main.txt"), "main base\n")
-	runTestGit(t, ctx, hostDir, "add", ".")
-	runTestGit(t, ctx, hostDir, "commit", "-q", "-m", "main base")
-	runTestGit(t, ctx, hostDir, "remote", "add", "origin", originDir)
-	runTestGit(t, ctx, hostDir, "push", "-q", "-u", "origin", "main")
-	runTestGit(t, ctx, hostDir, "switch", "-q", "-c", "feature")
-	writeTestFile(t, filepath.Join(hostDir, "feature.txt"), "feature base\n")
-	runTestGit(t, ctx, hostDir, "add", ".")
-	runTestGit(t, ctx, hostDir, "commit", "-q", "-m", "feature base")
-	runTestGit(t, ctx, hostDir, "push", "-q", "-u", "origin", "feature")
-	runTestGit(t, ctx, hostDir, "switch", "-q", "main")
-
-	runTestGit(t, ctx, "", "clone", "-q", originDir, containerDir)
-	runTestGit(t, ctx, hostDir, "remote", "add", "md-test", containerDir)
+	root := multiBranchPullFixture.copy(t)
+	hostDir = filepath.Join(root, "host")
+	containerDir = filepath.Join(root, "container")
 
 	logger := logtest.New(t)
 	ct = &Container{
@@ -785,18 +890,24 @@ func TestCheckRepoOverlap(t *testing.T) {
 
 // setupDiffTestRepo creates a repository on branch main with one commit,
 // tracking host/main as the container's mapped branches do.
-func setupDiffTestRepo(t *testing.T, ctx context.Context) string {
-	dir := t.TempDir()
-	runTestGit(t, ctx, dir, "init", "-q", "--initial-branch=main")
-	writeTestFile(t, filepath.Join(dir, "base.txt"), "base\n")
-	runTestGit(t, ctx, dir, "add", ".")
-	runTestGit(t, ctx, dir, "commit", "-q", "-m", "base")
-	runTestGit(t, ctx, dir, "update-ref", "refs/remotes/host/main", "HEAD")
-	runTestGit(t, ctx, dir, "config", "--replace-all", "remote.host.url", ".")
-	runTestGit(t, ctx, dir, "config", "--replace-all", "remote.host.fetch", "+refs/remotes/host/*:refs/remotes/host/*")
-	runTestGit(t, ctx, dir, "branch", "-q", "--set-upstream-to=host/main", "main")
-	return dir
-}
+// diffFixture is a repository whose main branch tracks host/main, a
+// remote-tracking ref served by the repository itself.
+var diffFixture = gitFixture{build: func(ctx context.Context, root string) error {
+	if err := runFixtureGit(ctx, []string{root, "init", "-q", "--initial-branch=main"}); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(root, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		return err
+	}
+	return runFixtureGit(ctx,
+		[]string{root, "add", "."},
+		[]string{root, "commit", "-q", "-m", "base"},
+		[]string{root, "update-ref", "refs/remotes/host/main", "HEAD"},
+		[]string{root, "config", "--replace-all", "remote.host.url", "."},
+		[]string{root, "config", "--replace-all", "remote.host.fetch", "+refs/remotes/host/*:refs/remotes/host/*"},
+		[]string{root, "branch", "-q", "--set-upstream-to=host/main", "main"},
+	)
+}}
 
 // runTestDiffCommand runs the generated container diff command and returns its
 // trimmed stdout and its stderr.
@@ -915,7 +1026,7 @@ func TestDiff(t *testing.T) {
 	t.Run("valid_retries_when_a_file_vanishes", func(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
-		dir := setupDiffTestRepo(t, ctx)
+		dir := diffFixture.copy(t)
 		vanishedPath := filepath.Join(dir, "vanished.txt")
 		writeTestFile(t, vanishedPath, "vanished\n")
 		writeTestFile(t, filepath.Join(dir, "retained.txt"), "retained\n")
@@ -941,7 +1052,7 @@ func TestDiff(t *testing.T) {
 	t.Run("valid_skips_an_untracked_file_that_vanishes_before_add", func(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
-		dir := setupDiffTestRepo(t, ctx)
+		dir := diffFixture.copy(t)
 		vanishedPath := filepath.Join(dir, "vanished.txt")
 		writeTestFile(t, vanishedPath, "vanished\n")
 		writeTestFile(t, filepath.Join(dir, "retained.txt"), "retained\n")
@@ -968,7 +1079,7 @@ fi`)
 	t.Run("valid_ignores_an_untracked_nested_repository", func(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
-		dir := setupDiffTestRepo(t, ctx)
+		dir := diffFixture.copy(t)
 		writeTestFile(t, filepath.Join(dir, "retained.txt"), "retained\n")
 		nested := filepath.Join(dir, "nested")
 		if err := os.Mkdir(nested, 0o750); err != nil {
@@ -987,7 +1098,7 @@ fi`)
 	t.Run("error_does_not_retry_unrelated_git_failure", func(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
-		dir := setupDiffTestRepo(t, ctx)
+		dir := diffFixture.copy(t)
 		writeTestFile(t, filepath.Join(dir, "untracked.txt"), "untracked\n")
 
 		cmd := exec.CommandContext(ctx, "bash", "-c", gitDiffCommand(&diffRequest{repo: dir, primaryBranch: "main", defaultRemote: "host", defaultBranch: "main", extraArgs: []string{"--stat"}})) //nolint:gosec // repo path is a test temp dir
@@ -1041,7 +1152,7 @@ fi`)
 	t.Run("valid_since_sync_point", func(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
-		dir := setupDiffTestRepo(t, ctx)
+		dir := diffFixture.copy(t)
 		writeTestFile(t, filepath.Join(dir, "synced.txt"), "synced\n")
 		runTestGit(t, ctx, dir, "add", ".")
 		runTestGit(t, ctx, dir, "commit", "-q", "-m", "synced")
@@ -1066,7 +1177,7 @@ fi`)
 	t.Run("valid_since_sync_point_survives_rebase_and_gc", func(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
-		dir := setupDiffTestRepo(t, ctx)
+		dir := diffFixture.copy(t)
 		baseCommit := runTestGit(t, ctx, dir, "rev-parse", "HEAD")
 		writeTestFile(t, filepath.Join(dir, "work.txt"), "work\n")
 		runTestGit(t, ctx, dir, "add", ".")
@@ -1104,7 +1215,7 @@ fi`)
 	t.Run("valid_since_sync_point_during_a_rebase", func(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
-		dir := setupDiffTestRepo(t, ctx)
+		dir := diffFixture.copy(t)
 		writeTestFile(t, filepath.Join(dir, "work.txt"), "work\n")
 		writeTestFile(t, filepath.Join(dir, "synced.txt"), "synced\n")
 		runTestGit(t, ctx, dir, "add", ".")
@@ -1142,7 +1253,7 @@ fi`)
 	t.Run("valid_reset_behind_the_sync_point_omits_the_upstream_note", func(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
-		dir := setupDiffTestRepo(t, ctx)
+		dir := diffFixture.copy(t)
 		baseCommit := runTestGit(t, ctx, dir, "rev-parse", "HEAD")
 		writeTestFile(t, filepath.Join(dir, "upstream.txt"), "upstream\n")
 		runTestGit(t, ctx, dir, "add", ".")
@@ -1164,7 +1275,7 @@ fi`)
 	t.Run("valid_quiet_omits_base_notes", func(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
-		dir := setupDiffTestRepo(t, ctx)
+		dir := diffFixture.copy(t)
 		writeTestFile(t, filepath.Join(dir, "work.txt"), "work\n")
 
 		stdout, stderr := runTestDiffCommand(t, ctx, &diffRequest{repo: dir, primaryBranch: "main", defaultRemote: "host", defaultBranch: "main", extraArgs: []string{"--quiet"}, quiet: true})
@@ -1556,6 +1667,25 @@ func TestBackupContainerBranchesCommands(t *testing.T) {
 			t.Fatalf("branches = %q, want none", got)
 		}
 	})
+}
+
+func TestGitConfigValues(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	runTestGit(t, ctx, dir, "init", "-q")
+	runTestGit(t, ctx, dir, "config", "branch.Feat.pushRemote", "first")
+	runTestGit(t, ctx, dir, "config", "--add", "branch.Feat.pushRemote", "last")
+	runTestGit(t, ctx, dir, "config", "branch.feat.merge", "refs/heads/other")
+	g := &git.Checkout{Root: dir, Logger: logtest.New(t)}
+	got, err := gitConfigValues(ctx, g, "branch.Feat.pushRemote", "branch.Feat.merge", "user.name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The subsection is case-sensitive, and the global test identity applies.
+	if want := []string{"last", "", "Test"}; !slices.Equal(got, want) {
+		t.Fatalf("gitConfigValues = %q, want %q", got, want)
+	}
 }
 
 func TestSubmoduleTree(t *testing.T) {
@@ -5432,8 +5562,8 @@ func TestFork(t *testing.T) {
 			if exists {
 				t.Fatal("new fork branch still exists after rollback")
 			}
-			if remote, err := optionalGitConfig(t.Context(), g, "branch.forked.remote"); err != nil || remote != "" {
-				t.Fatalf("fork branch remote after rollback = %q, %v; want absent", remote, err)
+			if values, err := gitConfigValues(t.Context(), g, "branch.forked.remote"); err != nil || values[0] != "" {
+				t.Fatalf("fork branch remote after rollback = %q, %v; want absent", values, err)
 			}
 		})
 
@@ -5450,8 +5580,8 @@ func TestFork(t *testing.T) {
 				t.Fatal(err)
 			}
 			g := &git.Checkout{Root: repo.GitRoot, Logger: logtest.New(t)}
-			if pushRemote, err := optionalGitConfig(t.Context(), g, "branch.forked.pushRemote"); err != nil || pushRemote != "" {
-				t.Fatalf("fork branch push remote = %q, %v; want stale value cleared", pushRemote, err)
+			if values, err := gitConfigValues(t.Context(), g, "branch.forked.pushRemote"); err != nil || values[0] != "" {
+				t.Fatalf("fork branch push remote = %q, %v; want stale value cleared", values, err)
 			}
 			if err := change.rollback(t.Context(), logtest.New(t)); err != nil {
 				t.Fatal(err)
@@ -5945,19 +6075,7 @@ func TestFork(t *testing.T) {
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				t.Parallel()
-				exe, err := os.Executable()
-				if err != nil {
-					t.Fatal(err)
-				}
-				dir := t.TempDir()
-				runtimeName := tt.rt
-				if runtime.GOOS == "windows" {
-					runtimeName += ".exe"
-				}
-				runtimePath := filepath.Join(dir, runtimeName)
-				if err := linkOrCopyExecutable(exe, runtimePath); err != nil {
-					t.Fatal(err)
-				}
+				runtimePath := filepath.Join(fakeRuntimeDir, tt.rt+exeSuffix)
 				logPath := filepath.Join(t.TempDir(), "runtime.log")
 				storePath := writeFakeRuntimeStore(t, &containerstest.Store{Images: []containerstest.Image{{ID: "sha256:snapshot", Tags: []string{"md-fork-md-source"}}}})
 				logger := logtest.New(t)

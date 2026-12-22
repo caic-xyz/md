@@ -627,14 +627,11 @@ func (r *Repo) resolveContainerBranchBase(ctx context.Context, logger *slog.Logg
 // malformed upstream metadata.
 func (r *Repo) branchUpstream(ctx context.Context, logger *slog.Logger, branch string) (remote, upstreamBranch string, ok bool, err error) {
 	g := &git.Checkout{Root: r.GitRoot, Logger: logger}
-	remote, err = optionalGitConfig(ctx, g, "branch."+branch+".remote")
+	values, err := gitConfigValues(ctx, g, "branch."+branch+".remote", "branch."+branch+".merge")
 	if err != nil {
 		return "", "", false, err
 	}
-	remoteRef, err := optionalGitConfig(ctx, g, "branch."+branch+".merge")
-	if err != nil {
-		return "", "", false, err
-	}
+	remote, remoteRef := values[0], values[1]
 	if remote == "" && remoteRef == "" {
 		return "", "", false, nil
 	}
@@ -742,8 +739,8 @@ func (r *Repo) mappedBranchUpstreamSpec(ctx context.Context, logger *slog.Logger
 	if err != nil {
 		return branchUpstreamSpec{}, fmt.Errorf("reading push remote for mapped branch %q: %w", branch, err)
 	}
-	g := &git.Checkout{Root: r.GitRoot, Logger: logger}
-	if r.isMDTransportRemote(ctx, g, pushRemote) {
+	// requiredMappedBranchUpstream already rejected an md transport remote.
+	if pushRemote != remote && r.isMDTransportRemote(ctx, &git.Checkout{Root: r.GitRoot, Logger: logger}, pushRemote) {
 		pushRemote = ""
 	}
 	return branchUpstreamSpec{remote: remote, branch: upstreamBranch, pushRemote: pushRemote}, nil
@@ -817,14 +814,11 @@ func (r *Repo) containerRemoteConfigs(ctx context.Context, logger *slog.Logger) 
 
 func (r *Repo) gitIdentity(ctx context.Context, logger *slog.Logger) (gitIdentity, error) {
 	g := &git.Checkout{Root: r.GitRoot, Logger: logger}
-	name, err := optionalGitConfig(ctx, g, "user.name")
+	values, err := gitConfigValues(ctx, g, "user.name", "user.email")
 	if err != nil {
-		return gitIdentity{}, fmt.Errorf("read Git user name for %s: %w", r.GitRoot, err)
+		return gitIdentity{}, fmt.Errorf("read Git identity for %s: %w", r.GitRoot, err)
 	}
-	email, err := optionalGitConfig(ctx, g, "user.email")
-	if err != nil {
-		return gitIdentity{}, fmt.Errorf("read Git user email for %s: %w", r.GitRoot, err)
-	}
+	name, email := values[0], values[1]
 	if r.submodule && (name == "" || email == "") {
 		parents, err := g.Superprojects(ctx)
 		if err != nil {
@@ -879,15 +873,42 @@ func (r *Repo) containerHooksPath(ctx context.Context, logger *slog.Logger) (str
 	return filepath.ToSlash(hooksPath), nil
 }
 
-func optionalGitConfig(ctx context.Context, g *git.Checkout, key string) (string, error) {
-	value, err := g.RunGit(ctx, "config", "--get", key)
-	if err == nil {
-		return value, nil
+// gitConfigValues returns the effective value of each key, or "" when it is
+// unset, reading every key in one git process. As with git config --get, the
+// last value wins.
+func gitConfigValues(ctx context.Context, g *git.Checkout, keys ...string) ([]string, error) {
+	canonical := make([]string, len(keys))
+	patterns := make([]string, len(keys))
+	for i, k := range keys {
+		canonical[i] = canonicalGitConfigKey(k)
+		patterns[i] = regexp.QuoteMeta(canonical[i])
 	}
+	values := make([]string, len(keys))
+	out, err := g.RunGit(ctx, "config", "--null", "--get-regexp", "^("+strings.Join(patterns, "|")+")$")
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 {
-		return "", nil
+		return values, nil
+	} else if err != nil {
+		return nil, err
 	}
-	return "", err
+	for entry := range strings.SplitSeq(out, "\x00") {
+		key, value, _ := strings.Cut(entry, "\n")
+		if i := slices.Index(canonical, key); i >= 0 {
+			values[i] = value
+		}
+	}
+	return values, nil
+}
+
+// canonicalGitConfigKey lowercases the section and variable names, which Git
+// compares case-insensitively and prints in lowercase. A subsection keeps its
+// case.
+func canonicalGitConfigKey(key string) string {
+	section, rest, ok := strings.Cut(key, ".")
+	if !ok {
+		return strings.ToLower(key)
+	}
+	i := strings.LastIndexByte(rest, '.')
+	return strings.ToLower(section) + "." + rest[:i+1] + strings.ToLower(rest[i+1:])
 }
 
 // createForkHostBranch creates destinationBranch at startPoint and gives it the
@@ -4048,11 +4069,11 @@ func (c *Container) removeSubmoduleRemotes(ctx context.Context, r *Repo) error {
 			return err
 		}
 		module := &git.Checkout{Root: child.GitRoot, Logger: c.Logger}
-		remoteURL, err := optionalGitConfig(ctx, module, "remote."+c.Name+".url")
+		values, err := gitConfigValues(ctx, module, "remote."+c.Name+".url")
 		if err != nil {
 			return err
 		}
-		if remoteURL == "user@"+c.Name+":"+child.ContainerPath {
+		if values[0] == "user@"+c.Name+":"+child.ContainerPath {
 			if _, err := module.RunGit(ctx, "remote", "remove", c.Name); err != nil {
 				return err
 			}
@@ -4694,11 +4715,11 @@ func gitIsAncestor(ctx context.Context, g *git.Checkout, ancestor, descendant st
 }
 
 func gitRebaseInProgress(ctx context.Context, g *git.Checkout) (bool, error) {
-	for _, name := range []string{"rebase-apply", "rebase-merge"} {
-		stateDir, err := g.RunGit(ctx, "rev-parse", "--git-path", name)
-		if err != nil {
-			return false, err
-		}
+	out, err := g.RunGit(ctx, "rev-parse", "--git-path", "rebase-apply", "--git-path", "rebase-merge")
+	if err != nil {
+		return false, err
+	}
+	for stateDir := range strings.SplitSeq(out, "\n") {
 		if !filepath.IsAbs(stateDir) {
 			stateDir = filepath.Join(g.Root, stateDir)
 		}
