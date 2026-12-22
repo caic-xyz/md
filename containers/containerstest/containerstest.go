@@ -2,6 +2,8 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
+// test helpers: fake containers.Runtime, cross-process Store, fake runtime executable
+
 // Package containerstest provides a stateful fake of [containers.Runtime].
 //
 // [FakeRuntime] serves tests in process. A fake runtime executable serves the

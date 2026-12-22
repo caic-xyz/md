@@ -2,6 +2,8 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
+// test helpers: per-test slog logger
+
 // Package logtest gives each test a logger that writes to its own output.
 package logtest
 

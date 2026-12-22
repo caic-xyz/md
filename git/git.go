@@ -2,6 +2,8 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
+// Git helpers: checkout discovery, remote to HTTPS, submodules and gitlinks, branches, refs
+
 // Package git provides git utility functions for repository introspection,
 // branch management, and pushing.
 package git

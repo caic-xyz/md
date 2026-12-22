@@ -2,6 +2,8 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
+// Container client: specialized image build, cache injection, image labels, prune, SSH keys, Warmup
+
 // Package md manages isolated Docker development containers for AI coding
 // agents.
 //

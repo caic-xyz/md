@@ -2,6 +2,8 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
+// Runtime abstraction: Docker/Podman discovery, Runtime interface, command redaction, events, stats parsing
+
 // Package containers wraps Docker and Podman command-line runtimes.
 package containers
 

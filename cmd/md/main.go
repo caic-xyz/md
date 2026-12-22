@@ -2,6 +2,8 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
+// md CLI: start/run/fork/push/pull/diff/ssh/vnc subcommands, container flags
+
 // Package main implements the md CLI for isolated development containers and resource limits.
 package main
 
