@@ -301,8 +301,8 @@ github.com/maratori/testableexamples v1.0.1 h1:HfOQXs+XgfeRBJ+Wz0XfH+FHnoY9TVqL6
 github.com/maratori/testableexamples v1.0.1/go.mod h1:XE2F/nQs7B9N08JgyRmdGjYVGqxWwClLPCGSQhXQSrQ=
 github.com/maratori/testpackage v1.1.2 h1:ffDSh+AgqluCLMXhM19f/cpvQAKygKAJXFl9aUjmbqs=
 github.com/maratori/testpackage v1.1.2/go.mod h1:8F24GdVDFW5Ew43Et02jamrVMNXLUNaOynhDssITGfc=
-github.com/maruel/genai v0.12.2-0.20261214050207-6375b0728570 h1:M8Cg3ewFJDxAzmwCPhmwZR9+1XZ0t1dRsFnExvipcT8=
-github.com/maruel/genai v0.12.2-0.20261214050207-6375b0728570/go.mod h1:kMaq7dL8kknui7c0Y2Vgg0+AsIH0tOg/GK/Kg7r46lQ=
+github.com/maruel/genai v0.13.0 h1:OaMVkTafpvCdix+30SWiIwAmJl/81OfIYG7koj9aq0U=
+github.com/maruel/genai v0.13.0/go.mod h1:TPjONZJlUeVuoDWqOTJbMYpeV0Wx51YcxbZxzsPnKPQ=
 github.com/maruel/httpjson v0.6.0 h1:eMZfLO0yldUiusEZBSFYJ6mamLQ56EKCGuz1B/ZuWC0=
 github.com/maruel/httpjson v0.6.0/go.mod h1:+4Yse4okCc3nh5h/W4isXUH/thOCjY1HI2QzJdldgHg=
 github.com/maruel/release v0.1.7 h1:X5cYYh/9yVo2xriEDOt1oCaRqcU3CdwPrHBiefURQk0=
@@ -451,8 +451,8 @@ github.com/tommy-muehle/go-mnd/v2 v2.5.1 h1:NowYhSdyE/1zwK9QCLeRb6USWdoif80Ie+v+
 github.com/tommy-muehle/go-mnd/v2 v2.5.1/go.mod h1:WsUAkMJMYww6l/ufffCD3m+P7LEvr8TnZn9lwVDlgzw=
 github.com/tphakala/go-flac v1.5.0 h1:73CkUXiCtSaWb7PjeqaFWiJAdk70UCpFoZ6zvBB/bc4=
 github.com/tphakala/go-flac v1.5.0/go.mod h1:B9n3N4Q6yJOXSzVULIbcJC6ZyFYPMCF3x/ruNIZ4QQ0=
-github.com/tphakala/simd v1.16.0 h1:dHw1NIuN56pjKsbi3uYdXQMYaGgT7brYXkdn3tsWDKQ=
-github.com/tphakala/simd v1.16.0/go.mod h1:eO53GkWg40mRbr2tzs0Xb1IMZQ5U8cMR+Aa1RlXUinE=
+github.com/tphakala/simd v1.19.0 h1:6egN8VtW1EWtIM+kmr0OyL3Awh5/RnVmjasq4/18vIw=
+github.com/tphakala/simd v1.19.0/go.mod h1:rqvJBAujzIRVoFc3p7TVE8EBC5HKs4kyCkIBeRxc/90=
 github.com/ultraware/funlen v0.2.0 h1:gCHmCn+d2/1SemTdYMiKLAHFYxTYz7z9VIDRaTGyLkI=
 github.com/ultraware/funlen v0.2.0/go.mod h1:ZE0q4TsJ8T1SQcjmkhN/w+MceuatI6pBFSxxyteHIJA=
 github.com/ultraware/whitespace v0.2.0 h1:TYowo2m9Nfj1baEQBjuHzvMRbp19i+RCcRYrSWoFa+g=
