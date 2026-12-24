@@ -3,7 +3,7 @@
 # Use of this source code is governed under the Apache License, Version 2.0
 # that can be found in the LICENSE file.
 
-# Build md release archives on Linux, including a universal macOS executable.
+# Build md release archives and checksums.txt on Linux, including a universal macOS executable.
 set -euo pipefail
 
 if [[ $# != 3 || ! $1 =~ ^v[0-9A-Za-z.-]+$ || ! $2 =~ ^[0-9a-f]{40}$ ]]; then
@@ -12,7 +12,16 @@ if [[ $# != 3 || ! $1 =~ ^v[0-9A-Za-z.-]+$ || ! $2 =~ ^[0-9a-f]{40}$ ]]; then
 fi
 version=$1
 commit=$2
-for tool in go git jq llvm-lipo tar gzip zip; do
+# Ubuntu's llvm-N packages install llvm-lipo only under their versioned
+# directories. GitHub's Ubuntu runners preinstall several through clang-N, so
+# use the newest one when none is on PATH; any version merges Mach-O files.
+if ! command -v llvm-lipo >/dev/null; then
+  lipo=$(printf '%s\n' /usr/lib/llvm-*/bin/llvm-lipo | sort -V | tail -n 1)
+  if [[ -x $lipo ]]; then
+    PATH=${lipo%/llvm-lipo}:$PATH
+  fi
+fi
+for tool in go git jq llvm-lipo tar gzip zip sha256sum; do
   command -v "$tool" >/dev/null || {
     echo "Missing release tool: $tool" >&2
     exit 1
@@ -62,3 +71,8 @@ done
 install -m 755 "$work/windows_amd64" md.exe
 touch -d "@$timestamp" LICENSE README.md md.exe
 zip -Xq "$output/md_${version#v}_windows_amd64.zip" LICENSE README.md md.exe
+
+# List each download explicitly so that a missing archive fails the build.
+cd -- "$output"
+sha256sum -- md_"${version#v}"_{darwin_all,linux_amd64,linux_arm64}.tar.gz \
+  md_"${version#v}"_windows_amd64.zip >checksums.txt

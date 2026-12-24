@@ -11,7 +11,7 @@ Generated from first-line comments by `scripts/update_agents_file_index.py`. Do 
 - `.github/workflows/docker-build-dispatch.yml`: Dispatch image builds from triggering events.
 - `.github/workflows/docker-build-root.yml`: Build the root base image on schedule.
 - `.github/workflows/docker-build-user.yml`: Build the user base image on schedule.
-- `.github/workflows/release-start.yml`: Stage md CLI archives from the release commit and publish them after push CI.
+- `.github/workflows/release-start.yml`: Publish md CLI archives through the shared release workflow after push CI.
 - `.golangci.yml`: Static analysis and formatting rules for the Go code.
 - `AGENTS.md`: Agent development guide
 - `Makefile`: Test, lint, and format the repository.
@@ -94,7 +94,7 @@ Generated from first-line comments by `scripts/update_agents_file_index.py`. Do 
 - `scripts/check-staged.sh`: Checks staged files and the file index before committing.
 - `scripts/install-git-hooks.sh`: Configures this checkout to run the repository's versioned Git hooks.
 - `scripts/lint_binaries.py`: Lint git-tracked files for unexpected binary data and executable files.
-- `scripts/package_release.sh`: Build md release archives on Linux, including a universal macOS executable.
+- `scripts/package_release.sh`: Build md release archives and checksums.txt on Linux, including a universal macOS executable.
 - `scripts/update_agents_file_index.py`: AGENTS_INDEX.md generation, first-line topic validation
 - `smoke_test.go`: End-to-end container lifecycle smoke tests.
 - `ssh.go`: SSH key generation and configuration.
