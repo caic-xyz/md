@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/gofrs/flock v0.13.2
-	github.com/maruel/genai v0.13.0
+	github.com/maruel/genai v0.13.1
 	github.com/maruel/roundtrippers v0.7.0
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sync v0.25.0
