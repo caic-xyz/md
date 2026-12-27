@@ -18,7 +18,6 @@ Generated from first-line comments by `scripts/update_agents_file_index.py`. Do 
 - `README.md`: md: My Development containers
 - `RELEASE_NOTES.md`: Pending md release notes
 - `client.go`: Container client: specialized image build, cache injection, image labels, prune, SSH keys, Warmup
-- `client_build_test.go`: Tests build support in client.go.
 - `client_test.go`: Tests for client.go
 - `cmd/md/main.go`: md CLI: start/run/fork/push/pull/diff/ssh/vnc subcommands, container flags
 - `cmd/md/main_test.go`: Tests for the md CLI tool.

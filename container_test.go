@@ -7386,3 +7386,34 @@ func TestUnmappedReposScript(t *testing.T) {
 		t.Errorf("scan without mapped repositories\n got %q\nwant %q", paths, wantPaths)
 	}
 }
+
+func TestConvertGitURLToHTTPS(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"https", "https://github.com/user/repo.git", "https://github.com/user/repo.git"},
+		{"https_credentials", "https://token:secret@github.com/user/repo.git", "https://github.com/user/repo.git"},
+		{"http_credentials", "http://token@example.com/repo.git", "http://example.com/repo.git"},
+		{"git_at", "git@github.com:user/repo.git", "https://github.com/user/repo.git"},
+		{"ssh_git", "ssh://git@github.com/user/repo.git", "https://github.com/user/repo.git"},
+		{"git_proto", "git://github.com/user/repo.git", "https://github.com/user/repo.git"},
+		{"unknown", "unknown://foo", "unknown://foo"},
+		{"local_path", "/tmp/repo.git", "/tmp/repo.git"},
+		{"local_path_space", "/tmp/my repo#1", "/tmp/my repo#1"},
+		{"scp_like", "alice@example.com:repo.git", "alice@example.com:repo.git"},
+		{"windows_path", `C:\Users\me\repo`, `C:\Users\me\repo`},
+		{"invalid_url", "https://%zz", ""},
+		{"whitespace", "  git@github.com:user/repo.git  ", "https://github.com/user/repo.git"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := convertGitURLToHTTPS(tt.in); got != tt.want {
+				t.Errorf("convertGitURLToHTTPS(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
