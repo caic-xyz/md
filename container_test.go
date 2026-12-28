@@ -5411,6 +5411,7 @@ func TestContainer(t *testing.T) {
 		})
 	})
 	t.Run("Fork", func(t *testing.T) {
+		t.Parallel()
 		t.Run("host_branch_tracks_source_upstream", func(t *testing.T) {
 			t.Parallel()
 			tests := []struct {

@@ -178,7 +178,7 @@ func TestRemoteToHTTPS(t *testing.T) {
 }
 
 func TestObjectStore(t *testing.T) {
-	t.Run("ReadGitlinkTree", func(t *testing.T) {
+	t.Run("ReadGitlinkTree", func(t *testing.T) { //nolint:paralleltest // The parent test sets GIT_WORK_TREE after this subtest.
 		ctx := t.Context()
 		root := canonicalTempDir(t)
 		checkout := &Checkout{Root: root, Logger: logtest.New(t)}
@@ -241,7 +241,7 @@ func TestObjectStore(t *testing.T) {
 		})
 	})
 
-	t.Run("ReadSubmoduleDeclarations", func(t *testing.T) {
+	t.Run("ReadSubmoduleDeclarations", func(t *testing.T) { //nolint:paralleltest // The parent test sets GIT_WORK_TREE after this subtest.
 		ctx := t.Context()
 		checkout := &Checkout{Root: canonicalTempDir(t), Logger: logtest.New(t)}
 		if _, err := checkout.RunGit(ctx, "init", "-q"); err != nil {

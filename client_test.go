@@ -1339,7 +1339,7 @@ func TestContainerNotListening(t *testing.T) { //nolint:paralleltest // fakeRunt
 	}
 }
 
-func TestBuildSpecializedImage(t *testing.T) { //nolint:tparallel // fakeRuntime uses t.Setenv, which cannot run in parallel tests.
+func TestBuildSpecializedImage(t *testing.T) { //nolint:paralleltest,tparallel // fakeRuntime uses t.Setenv, which cannot run in parallel tests.
 	t.Run("uses_local_remote_base_when_pull_fails", func(t *testing.T) { //nolint:paralleltest // fakeRuntime uses t.Setenv, which cannot run in parallel tests.
 		home := t.TempDir()
 		logPath := filepath.Join(home, "runtime.log")

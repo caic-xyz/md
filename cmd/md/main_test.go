@@ -839,7 +839,7 @@ func TestCommitMessageTokensFromEnv(t *testing.T) {
 	})
 }
 
-func TestCmdDiff(t *testing.T) { //nolint:tparallel // Sibling subtests set process environment.
+func TestCmdDiff(t *testing.T) { //nolint:paralleltest,tparallel // Sibling subtests set process environment.
 	t.Run("quiet_setup_failure_exits_two", func(t *testing.T) {
 		t.Parallel()
 		a := newApp(io.Discard)
