@@ -79,10 +79,6 @@ func ensurePublicKey(privPath string) error {
 // OpenSSH appends its 17-byte atomic temporary suffix ("." + 16 random chars).
 const maxControlSocketPathLen = 104 - 1 - 17
 
-// maxControlSocketDirLen leaves room for "/" plus the hashed socket filename
-// ("md-<16hex>.sock", 24 bytes) inside maxControlSocketPathLen.
-const maxControlSocketDirLen = maxControlSocketPathLen - 1 - 24
-
 // controlSocketPath returns the ControlMaster socket path for a container
 // inside a 0700 per-user directory, staying within macOS's 104-byte Unix
 // domain socket path limit.

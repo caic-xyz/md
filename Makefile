@@ -1,7 +1,7 @@
 # Test, lint, and format the repository.
 
 .DEFAULT_GOAL := help
-.PHONY: help test fix verify verify-go verify-lint verify-pylint verify-python verify-shell git-hooks custom-gcl
+.PHONY: help test fix verify verify-go verify-lint verify-pylint verify-python verify-shell lint-variants git-hooks custom-gcl
 
 # Command listing the shell scripts that shellcheck and shfmt cover: every tracked *.sh,
 # plus every tracked executable whose first line is a shell shebang, because the container
@@ -44,6 +44,12 @@ verify-go:
 verify-lint: custom-gcl
 	@./custom-gcl run --show-stats=false ./...
 
+# verify lints the Linux build with the smoke tag. This lints the Windows
+# (!linux and _windows.go) files. It stays out of verify to keep it fast; CI
+# runs it after verify.
+lint-variants: custom-gcl
+	@GOOS=windows ./custom-gcl run --show-stats=false ./...
+
 verify-pylint:
 	@uv run --locked pylint --score=n .
 
@@ -79,7 +85,8 @@ help:
 	@echo 'md - coding agent container'
 	@echo ''
 	@echo 'Available targets:'
-	@printf '  %-14s - %s\n' 'make fix' 'Apply every autofix, then refresh the file index'
-	@printf '  %-14s - %s\n' 'make verify' 'Static gate: gofmt, ruff, pylint, shfmt, shellcheck, licenses, docs'
-	@printf '  %-14s - %s\n' 'make test' 'Run Go tests with coverage and benchmark smoke checks'
-	@printf '  %-14s - %s\n' 'make git-hooks' 'Install git hooks'
+	@printf '  %-18s - %s\n' 'make fix' 'Apply every autofix, then refresh the file index'
+	@printf '  %-18s - %s\n' 'make verify' 'Static gate: gofmt, ruff, pylint, shfmt, shellcheck, licenses, docs'
+	@printf '  %-18s - %s\n' 'make lint-variants' 'Lint the Windows Go files that verify skips (CI runs it)'
+	@printf '  %-18s - %s\n' 'make test' 'Run Go tests with coverage and benchmark smoke checks'
+	@printf '  %-18s - %s\n' 'make git-hooks' 'Install git hooks'

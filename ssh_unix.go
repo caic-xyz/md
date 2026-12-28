@@ -16,6 +16,10 @@ import (
 	"syscall"
 )
 
+// maxControlSocketDirLen leaves room for "/" plus the hashed socket filename
+// ("md-<16hex>.sock", 24 bytes) inside maxControlSocketPathLen.
+const maxControlSocketDirLen = maxControlSocketPathLen - 1 - 24
+
 func controlSocketDir() string {
 	name := fmt.Sprintf("md-%d", os.Getuid())
 	if base := filepath.Clean(os.TempDir()); filepath.IsAbs(base) {
