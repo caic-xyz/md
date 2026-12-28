@@ -1,6 +1,13 @@
 # Environment
 
-You are running inside a container.
+You are running inside a disposable container. Change it as the task needs, without asking: install, upgrade, downgrade,
+or remove tools and packages in your home directory, and edit its configuration.
+
+Two things are not disposable, because the host shares them:
+
+- The projects under `~/src`, which hold the user's work.
+- Directories mounted from the host, such as `~/.claude`, `~/.codex`, and `~/.config/gcloud`. Changing or deleting files
+  there changes the user's machine. List them with `findmnt -rno TARGET | grep "^$HOME"`.
 
 Specialized images install coding agents over HTTPS. Custom base images need `curl` and a CA trust store
 (`ca-certificates` on Debian), including when packages are installed with `--no-install-recommends`.
@@ -17,6 +24,15 @@ When a tool is missing, tell the user to run:
 ```bash
 docker exec -it -u root <container> bash -lc 'apt-get install -y <package>'
 ```
+
+## Switching the Node.js, npm, or pnpm version
+
+Install the version a project pins instead of working around the mismatch or relaxing the pin:
+
+- Node.js, with its npm and npx: `. ~/.nvm/nvm.sh && nvm install <version>`. Every new shell returns to the highest
+  installed version, so prefix each later command with `. ~/.nvm/nvm.sh && nvm use <version> &&`.
+- npm alone: `npm install -g npm@<version>`.
+- pnpm: `pnpm self-update <version>`.
 
 ## Preinstalled Tools
 
