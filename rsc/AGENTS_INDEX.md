@@ -1,0 +1,42 @@
+# Container image sources: root, user and specialized Dockerfiles, setup scripts, shell environment, startup
+
+Generated from first-line comments by `scripts/update_agents_file_index.py`. Do not edit below the heading.
+
+- `root/Dockerfile`: syntax=docker/dockerfile:1.6
+- `root/etc/profile.d/00-bash-env.sh`: Source md's shared Bash environment for login shells.
+- `root/root/setup/1_packages.sh`: Install core system packages (runs as root).
+- `root/root/setup/2_neovim.sh`: Install the latest stable Neovim build and wire common aliases.
+- `root/root/setup/3_extrepo.sh`: Install extrepo packages: Google Chrome (amd64 only), GitHub CLI, Tailscale.
+- `root/root/setup/4_create_user.sh`: Create the unprivileged user account.
+- `root/root/setup/5_kvm.sh`: Make sure kvm is accessible to user inside the container.
+- `root/root/setup/6_radare2.sh`: Install the latest radare2 release from GitHub.
+- `root/root/setup/7_podman.sh`: Configure Podman for rootless container-in-container support.
+- `root/usr/local/bin/measure_exec.sh`: Wrapper script to measure execution time of a command and log it to a markdown table.
+- `specialized/root/setup/check.sh`: Check the md startup contract; the specialized build runs it and start.sh sources it.
+- `specialized/root/setup/identity.sh`: Place the development account at md's container UID/GID; the specialized build runs it once.
+- `specialized/root/start.sh`: Container entrypoint: md runs this as root to prepare the container, then idles.
+- `specialized/root/tailscale-up.sh`: Log tailscaled in with the pre-authorized key in TAILSCALE_AUTHKEY.
+- `specialized/root/vnc-start.sh`: Start Xvnc and XFCE - runs synchronously during container startup.
+- `specialized/root/xfce-monitor.sh`: Monitor XFCE session, restart if it dies
+- `specialized/root/xvnc-monitor.sh`: Monitor Xvnc, restart if it dies
+- `specialized/usr/local/share/md/user_setup/1_install-harnesses.sh`: Install current coding agents in a specialized image.
+- `user/Dockerfile`: syntax=docker/dockerfile:1.6
+- `user/home/user/.agents/skills/md-container-environment/SKILL.md`: Development environment and tool integration guide for the md container.
+- `user/home/user/.config/bash.d/10-env.sh`: User environment files (API keys).
+- `user/home/user/.config/bash.d/20-android.sh`: Android SDK paths.
+- `user/home/user/.config/bash.d/30-nvm.sh`: NVM (Node Version Manager) paths.
+- `user/home/user/.config/bash.d/40-dbus.sh`: DBus session environment created by container startup.
+- `user/home/user/.config/bash.d/80-path.sh`: Common PATH entries and shell defaults.
+- `user/home/user/.config/bash.d/90-git.sh`: Git completion and prompt helpers.
+- `user/home/user/.config/bash.d/95-shell.sh`: Interactive shell aliases.
+- `user/home/user/setup/1_go.sh`: Install the latest Go toolchain reported by go.dev and set up go tools.
+- `user/home/user/setup/2_nodejs.sh`: Install nvm, node.js, standalone pnpm, and global Node packages (as user).
+- `user/home/user/setup/3_bun.sh`: Install Bun (as user)
+- `user/home/user/setup/4_android.sh`: Install Android SDK tools, emulator, and system images on x64 (runs as user).
+- `user/home/user/setup/5_rust.sh`: Install the latest Rust toolchain via rustup.
+- `user/home/user/setup/6_python.sh`: Install Python development tools (runs as user)
+- `user/home/user/setup/7_llm_tools.sh`: Install Standalone LLM Tools: Amp, Claude (as user)
+- `user/home/user/setup/bashrc_cleanup.sh`: Remove installer-appended lines from .bashrc.
+- `user/home/user/setup/generate_version_report.sh`: Generate version report for installed tools
+- `user/home/user/setup/share_with_group.sh`: Share new home files with the md-share group at the owner's access, run at the end of each md-user build step.
+- `user/home/user/src/AGENTS.md`: Environment
