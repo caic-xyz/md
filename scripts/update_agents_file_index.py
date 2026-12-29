@@ -188,6 +188,7 @@ def _first_comment(filepath: str) -> str | None:
         "*.kt": ("//", "/*"),
         "*.md": ("#",),
         "*.mjs": ("//", "/*"),
+        "*.ps1": ("#",),
         "*.py": ("#",),
         "*.service": ("#",),
         "*.sh": ("#",),
@@ -235,6 +236,9 @@ def _first_comment(filepath: str) -> str | None:
         if sline.startswith(f"{prefix} nolint"):
             continue
         if sline.startswith(f"{prefix} swift-tools-version:"):
+            continue
+        # PowerShell matches #Requires in any case.
+        if fname.endswith(".ps1") and sline.lower().startswith("#requires "):
             continue
         # Skip YAML front-matter delimiters and shebangs.
         if sline == "---" or sline.startswith("#!"):
@@ -369,13 +373,36 @@ def update_index(target: str, content: str, check: bool, script_path: str) -> bo
     return False
 
 
+def split_candidates(paths: list[str]) -> list[tuple[str, int]]:
+    """Return (directory, entry count) pairs that should each own a nested index.
+
+    A chain of single subdirectories collapses to its deepest directory, and a
+    directory that would itself be too large yields its own candidates instead,
+    unless the entries they leave behind would still be too many.
+    """
+    counts = collections.Counter(path.split("/", 1)[0] for path in paths if "/" in path)
+    candidates: list[tuple[str, int]] = []
+    for directory, n in sorted(counts.items()):
+        if n < SPLIT_MIN_SHARED:
+            continue
+        below = [path.split("/", 1)[1] for path in paths if path.startswith(directory + "/")]
+        while all("/" in path for path in below) and len({path.split("/", 1)[0] for path in below}) == 1:
+            directory += "/" + below[0].split("/", 1)[0]
+            below = [path.split("/", 1)[1] for path in below]
+        nested = split_candidates(below) if n > SPLIT_MAX_ENTRIES else []
+        if nested and n - sum(m for _, m in nested) <= SPLIT_MAX_ENTRIES:
+            candidates.extend((f"{directory}/{child}", m) for child, m in nested)
+        else:
+            candidates.append((directory, n))
+    return candidates
+
+
 def warn_if_large(target: str, entries: list[str]) -> None:
     """Suggest nested indexes for subdirectories that dominate a large index."""
     nested = [path for path in entries if "/" in path]
     if len(entries) <= SPLIT_MAX_ENTRIES or len(nested) < SPLIT_MIN_NESTED:
         return
-    counts = collections.Counter(path.split("/", 1)[0] for path in nested)
-    shared = sorted((d, n) for d, n in counts.items() if n >= SPLIT_MIN_SHARED)
+    shared = split_candidates(entries)
     if not shared:
         return
     print(
