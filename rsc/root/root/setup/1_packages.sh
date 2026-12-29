@@ -103,6 +103,7 @@ apt-get install -qq -y --no-install-recommends \
   lsof \
   man-db \
   meson \
+  moreutils \
   net-tools \
   ninja-build \
   nmap \
