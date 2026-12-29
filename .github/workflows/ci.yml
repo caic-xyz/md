@@ -123,6 +123,19 @@ jobs:
           sudo mkdir -p /etc/docker
           echo '{"features": {"containerd-snapshotter": false}}' | sudo tee /etc/docker/daemon.json
           sudo systemctl start containerd.service docker.service
+      - name: Configure Podman storage
+        if: matrix.runtime == 'podman'
+        # The first keep-id container of each image makes Podman chown a copy of
+        # that image (docs/ROOTLESS.md). On the runner's ext4, overlayfs copies
+        # and syncs every file. Btrfs clones them instead. The smoke test puts
+        # its Podman store under TMPDIR. The image file is sparse.
+        run: |
+          truncate -s 60G "$RUNNER_TEMP/btrfs.img"
+          mkfs.btrfs -q "$RUNNER_TEMP/btrfs.img"
+          sudo mkdir /mnt/smoke
+          sudo mount -o loop "$RUNNER_TEMP/btrfs.img" /mnt/smoke
+          sudo chown "$USER" /mnt/smoke
+          echo TMPDIR=/mnt/smoke >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:

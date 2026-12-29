@@ -82,15 +82,29 @@ this case:
 
 ## The other cost: keep-id copies every new image once
 
-The first keep-id container of an image takes minutes on a large image: about
-160 s for an md-user fork snapshot on CI. Rootless Podman on native overlay
-cannot use idmapped mounts, because the kernel requires `CAP_SYS_ADMIN` over the
-store's filesystem (`can_idmap_mount`, Linux `fs/namespace.c`), so its overlay
-driver reports `Supports shifting: false`. The keep-id map never equals an
-image's own map, so containers/storage creates a layer over the image and
-chowns the whole merged tree into the mapping (`imageTopLayerForMapping` in
-`store.go`, `UpdateLayerIDMap` in `layers.go`). The copy costs about the image's
-size on disk, and later containers of the same image and mapping reuse it.
+The first keep-id container of an image copies the whole image. Rootless Podman
+on native overlay cannot use idmapped mounts, because the kernel requires
+`CAP_SYS_ADMIN` over the store's filesystem (`can_idmap_mount`, Linux
+`fs/namespace.c`), so its overlay driver reports `Supports shifting: false`. The
+keep-id map never equals an image's own map, so containers/storage creates a
+layer over the image and chowns the whole merged tree into the mapping
+(`imageTopLayerForMapping` in `store.go`, `UpdateLayerIDMap` in `layers.go`).
+Later containers of the same image and mapping reuse the copy.
+
+The file system of the store decides what the copy costs. Each chown makes
+overlayfs copy the file up (`ovl_copy_up_file`, Linux `fs/overlayfs/copy_up.c`).
+On ext4 it copies and syncs the data of every file, so the copy takes about the
+image's size on disk. On a file system with reflinks, such as Btrfs or XFS, it
+clones the file instead, which is about 10 to 30 times faster and shares the
+data. `podman create` in a 4-CPU VM (Podman 5.7.0, Linux 7.0, arm64 md-user):
+
+| store | first keep-id container | container of a fork snapshot |
+|-------|--:|--:|
+| ext4  | 186 s | 273 s |
+| XFS   | 19 s  | 21 s  |
+| Btrfs | 9 s   | 9 s   |
+
+The Podman smoke job in CI therefore puts its store on Btrfs.
 
 `commit` and `build` store unmapped layers, so a fork snapshot is a new image
 and pays the copy again: its `commit` takes under a second with native overlay
