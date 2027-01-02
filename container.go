@@ -103,6 +103,12 @@ const (
 	containerSSHReadyTimeout        = 2 * time.Minute
 	containerSSHCommandRetryTimeout = 30 * time.Second
 
+	// noOptionalLocks keeps the rest of a container script from taking index locks
+	// that Git can do without. "git add" and "git diff" run "git status" in each
+	// submodule, which otherwise refreshes its index under index.lock and makes a
+	// concurrent commit of the agent there fail.
+	noOptionalLocks = "export GIT_OPTIONAL_LOCKS=0"
+
 	revokeSudoCommand = `if id -nG user | tr ' ' '\n' | grep -qx sudo; then
 	deluser user sudo >/dev/null 2>&1 || true
 fi
@@ -2223,8 +2229,8 @@ func (c *Container) Push(ctx context.Context, stdout, stderr io.Writer, target R
 	backupBranch := "backup-" + time.Now().Format("20060102-150405")
 	// The incoming refs now hold the host commits without moving container
 	// branches. Commit pending work before checking which histories a reset loses.
-	backupCommands := make([]string, 0, 7+2*len(r.Branches))
-	backupCommands = append(backupCommands, "cd "+mp)
+	backupCommands := make([]string, 0, 8+2*len(r.Branches))
+	backupCommands = append(backupCommands, noOptionalLocks, "cd "+mp)
 	backupCommands = append(backupCommands, gitIdentityCommands("--local", identity)...)
 	backupCommands = append(backupCommands,
 		"git add .",
@@ -2479,7 +2485,7 @@ func gitDiffCommand(req *diffRequest) string {
 	commands := []string{
 		"cd " + shellQuote(req.repo) + " || exit 2",
 		baseRefCommand,
-		"export GIT_OPTIONAL_LOCKS=0",
+		noOptionalLocks,
 		`index_path=$(git rev-parse --git-path index) || exit 2`,
 		`tmp_index=$(mktemp) || exit 2`,
 		`diff_stdout=$(mktemp) || exit 2`,
@@ -3545,7 +3551,7 @@ func (c *Container) fetchWithSubmoduleTree(ctx context.Context, stdout, stderr i
 			"{ git merge-base --is-ancestor \"$old\" HEAD || { echo "+shellQuote("cannot pull detached submodule work: the container branch "+r.Branches[0]+" is not an ancestor of HEAD; preserve HEAD on a branch, switch to "+r.Branches[0]+", and cherry-pick or merge the work before pulling")+" >&2; exit 1; }; } && "+
 			"git update-ref "+ref+" HEAD \"$old\" && git symbolic-ref HEAD "+ref+"; fi")
 	}
-	commitPrefix := strings.Join(commitCommands, " && ")
+	commitPrefix := noOptionalLocks + " && " + strings.Join(commitCommands, " && ")
 	commitMsg := "Pull from md"
 	verifyFlag := ""
 	if opts.NoVerify {
@@ -3618,7 +3624,7 @@ func (c *Container) fetchSubmodule(ctx context.Context, stdout, stderr io.Writer
 // checkout at dir, honoring opts.Provider and opts.NoVerify. A clean checkout
 // stays unchanged.
 func (c *Container) commitPending(ctx context.Context, stdout, stderr io.Writer, dir string, opts *FetchOpts) error {
-	prefix := "cd " + shellQuote(dir) + " && git add ."
+	prefix := noOptionalLocks + " && cd " + shellQuote(dir) + " && git add ."
 	msg := "Pull from md"
 	if opts.Provider != nil {
 		dirty, err := c.runCmd(ctx, "", c.SSHCommand(nil, prefix+` && status=0 && { git diff --cached --quiet || status=$?; } && if [ "$status" -gt 1 ]; then exit "$status"; fi && printf '%s' "$status"`))
